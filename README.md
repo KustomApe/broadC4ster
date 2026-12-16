@@ -1,27 +1,50 @@
 # BroadC4ster
 
-YouTube / Twitch / Kick へ**同時配信**できる macOS 用配信アプリ（SwiftUI）。
+YouTube / Twitch / Kick へ**同時配信**できる macOS 用配信アプリ（Rust / egui）。
+
+## インストール（Homebrew）
+```sh
+brew install kustomape/tap/broadc4ster
+broadc4ster
+```
+ffmpeg も依存として自動で入ります。ターミナルから起動するため、カメラ・マイク・**画面収録**の許可はターミナルアプリに対して求められます（画面収録を許可したらターミナルを再起動）。
 
 ## 機能
 - **マルチ配信**: 1回のエンコード（VideoToolbox H.264 + AAC）で YouTube・Twitch・Kick に同時送信。1つが落ちても他は継続。ローカル録画（.mkv）も同時に可能
 - **カメラ円抜き（ワイプ）**: 円 / 角丸 / 四角、サイズ・位置・ズーム・切り抜き位置・ミラー・枠線（太さ/色）・影。プレビュー上でドラッグして移動
 - **コメント表示**: 3プラットフォームのチャットを1つのパネルに統合。配信画面へのオーバーレイ（位置・幅・文字サイズ・背景の濃さ・表示時間・最大数）
 - **スポットライト**: コメントをダブルクリックすると、配信画面の上部に大きく表示
-- **背景**: 画面キャプチャ（ScreenCaptureKit、自アプリは自動で除外）/ カメラ全画面 / 単色
+- **背景**: 画面キャプチャ（ScreenCaptureKit、自アプリは自動で除外）/ カメラ全画面 / 画像 / 単色
 - **音声**: マイク + システム音声（PC音）のミックス、レベルメーター
 - 出力: 720p / 1080p / 1440p / 縦型 1080×1920、30/60fps
 
-## 必要なもの
-- macOS 14 以降、Xcode（Swift 6）
-- ffmpeg: `brew install ffmpeg`
-
-## ビルドと起動
+## ソースからビルド
+必要なもの: macOS 14 以降、Rust（`brew install rust`）、Xcode または Command Line Tools、`brew install ffmpeg`
 ```sh
-./scripts/build-app.sh
-open build/BroadC4ster.app
+cargo build --release
+./target/release/broadc4ster
+cargo test                      # 単体テスト
+cargo test -- --ignored         # ffmpeg で実エンコード / コメント描画の確認（BROADC4STER_PNG=out.png で画像出力）
 ```
-初回はカメラ・マイク・**画面収録**の許可が必要です。画面収録を許可したらアプリを再起動してください。
-（アドホック署名のため、再ビルド後はキーチェーンへのアクセス確認が出ることがあります）
+設定は `~/Library/Application Support/BroadC4ster/config.json`、ストリームキーと API キーはキーチェーン（Swift 版と同じ項目なので引き継がれます）。
+
+### 構成
+| 部分 | 実装 |
+|---|---|
+| UI | eframe / egui |
+| 画面・システム音声 | ScreenCaptureKit（`screencapturekit` クレート） |
+| カメラ | ffmpeg の avfoundation 入力（RGBA で読み込み） |
+| マイク | cpal（Core Audio） |
+| 合成・コメント描画 | tiny-skia + cosmic-text（CPU） |
+| エンコード・配信 | ffmpeg 1プロセス（映像は stdin、音声は名前付きパイプ、tee で全配信先へ） |
+| チャット | tokio + tokio-tungstenite（Twitch IRC / Kick Pusher）、reqwest（YouTube Data API） |
+
+### Homebrew のリリース手順
+1. `Cargo.toml` と `packaging/macos/Info.plist` のバージョンを上げ、`git tag vX.Y.Z && git push --tags`
+2. `curl -L https://github.com/KustomApe/broadC4ster/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256`
+3. `packaging/homebrew/broadc4ster.rb` の `url` と `sha256` を更新し、tap リポジトリ `KustomApe/homebrew-tap` の `Formula/broadc4ster.rb` にコピー
+
+`brew install --HEAD kustomape/tap/broadc4ster` で master から直接ビルドもできます。
 
 ## 設定（⌘,）
 | タブ | 内容 |
@@ -31,7 +54,7 @@ open build/BroadC4ster.app
 | 映像 | 解像度、fps、エンコーダ、ビットレート |
 | 詳細 | ffmpeg のパス、ffmpeg のログ（キーは伏せ字） |
 
-ショートカット: ⇧⌘L 配信開始/停止、⇧⌘T テストコメント
+ショートカット: ⇧⌘L 配信開始/停止、⇧⌘T テストコメント、⌘, 設定
 
 ## 注意
 - YouTube のチャット取得は API の割り当て（1日 10,000 ユニット）を使います。取得間隔を長くすると長時間の配信でも足ります

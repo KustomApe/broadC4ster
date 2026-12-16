@@ -3,3 +3,4 @@ build/
 *.xcodeproj/xcuserdata/
 .swiftpm/
 .DS_Store
+/target
