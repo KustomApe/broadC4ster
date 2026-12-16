@@ -1,0 +1,251 @@
+//! Camera input through ffmpeg's avfoundation device, read as raw RGBA frames.
+
+use super::LatestFrame;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
+
+/// Lists avfoundation video devices as (index, name), screens excluded.
+pub fn cameras(ffmpeg: Option<&str>) -> Vec<(usize, String)> {
+    let Some(ffmpeg) = ffmpeg else { return Vec::new() };
+    let Ok(out) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    parse_device_list(&String::from_utf8_lossy(&out.stderr))
+}
+
+pub fn parse_device_list(log: &str) -> Vec<(usize, String)> {
+    let re = regex::Regex::new(r"\] \[(\d+)\] (.+)$").unwrap();
+    let mut in_video = false;
+    let mut out = Vec::new();
+    for line in log.lines() {
+        if line.contains("AVFoundation video devices") {
+            in_video = true;
+            continue;
+        }
+        if line.contains("AVFoundation audio devices") {
+            break;
+        }
+        if !in_video {
+            continue;
+        }
+        if let Some(c) = re.captures(line) {
+            let name = c[2].trim().to_string();
+            if !name.starts_with("Capture screen") {
+                if let Ok(i) = c[1].parse() {
+                    out.push((i, name));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct CameraSource {
+    pub latest: Arc<LatestFrame>,
+    child: Arc<Mutex<Option<Child>>>,
+    generation: Arc<AtomicU64>,
+    active: Option<String>,
+    errors: mpsc::Sender<String>,
+}
+
+impl CameraSource {
+    pub fn new(errors: mpsc::Sender<String>) -> Self {
+        CameraSource {
+            latest: Arc::new(LatestFrame::default()),
+            child: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
+            active: None,
+            errors,
+        }
+    }
+
+    /// Starts (or switches) the camera. An empty name selects the first camera.
+    pub fn start(&mut self, device: &str, ffmpeg: Option<String>) {
+        if self.active.as_deref() == Some(device) {
+            return;
+        }
+        self.stop();
+        let Some(ffmpeg) = ffmpeg else {
+            let _ = self.errors.send("カメラには ffmpeg が必要です（brew install ffmpeg）".into());
+            return;
+        };
+        self.active = Some(device.to_string());
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (latest, child_slot, gen_ref, errors, wanted) =
+            (self.latest.clone(), self.child.clone(), self.generation.clone(), self.errors.clone(), device.to_string());
+        std::thread::Builder::new()
+            .name("camera".into())
+            .spawn(move || {
+                let list = cameras(Some(&ffmpeg));
+                let index = list
+                    .iter()
+                    .find(|(_, n)| !wanted.is_empty() && *n == wanted)
+                    .or_else(|| list.first())
+                    .map(|(i, _)| *i);
+                let Some(index) = index else {
+                    let _ = errors.send("カメラが見つかりません".into());
+                    return;
+                };
+                let mut last_err = String::new();
+                for rate in ["30", "29.97", "25", "24", "15", "60"] {
+                    if gen_ref.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    match run_capture(&ffmpeg, index, rate, &latest, &child_slot, &gen_ref, generation) {
+                        Ok(()) => return,
+                        Err(e) if e.contains("framerate") || e.contains("frame rate") => last_err = e,
+                        Err(e) => {
+                            last_err = e;
+                            break;
+                        }
+                    }
+                }
+                if gen_ref.load(Ordering::SeqCst) == generation {
+                    let _ = errors.send(format!("カメラを開けません: {last_err}"));
+                }
+            })
+            .ok();
+    }
+
+    pub fn stop(&mut self) {
+        self.active = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.latest.set(None);
+    }
+}
+
+impl Drop for CameraSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs one ffmpeg capture until it ends. Ok means it produced frames and then stopped.
+fn run_capture(
+    ffmpeg: &str,
+    index: usize,
+    rate: &str,
+    latest: &LatestFrame,
+    child_slot: &Mutex<Option<Child>>,
+    gen_ref: &AtomicU64,
+    generation: u64,
+) -> Result<(), String> {
+    let mut child = Command::new(ffmpeg)
+        .args(["-hide_banner", "-nostats", "-loglevel", "info", "-f", "avfoundation", "-framerate", rate])
+        .arg("-i")
+        .arg(format!("{index}:none"))
+        // Keep frames small enough for real-time compositing.
+        .args(["-vf", "scale='min(1920,iw)':-2", "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    *child_slot.lock().unwrap() = Some(child);
+    if gen_ref.load(Ordering::SeqCst) != generation {
+        if let Some(mut c) = child_slot.lock().unwrap().take() {
+            let _ = c.kill();
+        }
+        return Ok(());
+    }
+
+    // ffmpeg prints the output stream size before the first frame.
+    let (size_tx, size_rx) = mpsc::channel::<Result<(usize, usize), String>>();
+    std::thread::spawn(move || {
+        let size_re = regex::Regex::new(r", (\d{2,5})x(\d{2,5})").unwrap();
+        let mut in_output = false;
+        let mut sent = false;
+        let mut tail: Vec<String> = Vec::new();
+        let mut fr_err: Option<String> = None;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("Output #0") {
+                in_output = true;
+            }
+            if !sent && in_output && line.contains("Video:") {
+                if let Some(c) = size_re.captures(&line) {
+                    let w = c[1].parse().unwrap_or(0);
+                    let h = c[2].parse().unwrap_or(0);
+                    let _ = size_tx.send(Ok((w, h)));
+                    sent = true;
+                }
+            }
+            if !sent {
+                if line.contains("not supported") && fr_err.is_none() {
+                    fr_err = Some(line.clone());
+                }
+                tail.push(line);
+                if tail.len() > 6 {
+                    tail.remove(0);
+                }
+            }
+        }
+        if !sent {
+            let msg = fr_err.or_else(|| tail.iter().rev().find(|l| l.contains("rror")).cloned());
+            let _ = size_tx.send(Err(msg.unwrap_or_else(|| tail.join(" / "))));
+        }
+    });
+
+    let (w, h) = size_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "カメラの応答がありません".to_string())??;
+    if w == 0 || h == 0 {
+        return Err("カメラ映像のサイズを取得できません".into());
+    }
+    let started = Instant::now();
+    let mut frames = 0u64;
+    let mut buf = vec![0u8; w * h * 4];
+    loop {
+        if stdout.read_exact(&mut buf).is_err() {
+            break;
+        }
+        if gen_ref.load(Ordering::SeqCst) != generation {
+            break;
+        }
+        if let Some(mut pm) = Pixmap::new(w as u32, h as u32) {
+            pm.data_mut().copy_from_slice(&buf);
+            // Cameras are opaque; make sure alpha is too so the data is valid premultiplied RGBA.
+            for px in pm.data_mut().chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            latest.set(Some(std::sync::Arc::new(pm)));
+            frames += 1;
+        }
+    }
+    if let Some(mut c) = child_slot.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if frames == 0 && started.elapsed() < Duration::from_secs(5) {
+        return Err("カメラから映像が届きません".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_avfoundation_list() {
+        let log = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                   [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+                   [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+                   [AVFoundation indev @ 0x1] AVFoundation audio devices:\n\
+                   [AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n";
+        assert_eq!(parse_device_list(log), vec![(0, "FaceTime HD Camera".to_string())]);
+    }
+}

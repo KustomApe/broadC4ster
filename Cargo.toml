@@ -1,0 +1,42 @@
+[package]
+name = "broadc4ster"
+version = "0.2.0"
+edition = "2024"
+description = "macOS multistreaming studio for YouTube, Twitch and Kick"
+repository = "https://github.com/KustomApe/broadC4ster"
+build = "build.rs"
+
+[[bin]]
+name = "broadc4ster"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+screencapturekit = { version = "12", features = ["macos_14_0"] }
+cpal = "0.18"
+tiny-skia = "0.12"
+cosmic-text = "0.19"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+security-framework = "3"
+libc = "0.2"
+dirs = "7"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+chrono = "0.4"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Compositing runs per pixel; keep dev builds usable.
+[profile.dev]
+opt-level = 2
