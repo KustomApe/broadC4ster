@@ -54,6 +54,7 @@ struct DestinationsSettings: View {
 
 struct ChatSettings: View {
     @EnvironmentObject var settings: SettingsStore
+    @EnvironmentObject var chat: ChatHub
 
     var body: some View {
         let c = $settings.config.chat
@@ -61,8 +62,14 @@ struct ChatSettings: View {
             Section("YouTube") {
                 SecureField("Data API キー", text: $settings.youtubeAPIKey)
                 TextField("配信の URL または 動画ID", text: c.youtubeVideo)
-                LabeledSlider(title: "取得間隔(最小)", value: c.youtubeMinPollSeconds, range: 2...30, step: 1, format: { "\(Int($0))秒" })
-                Text("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください。1日の無料枠(10,000ユニット)は約5秒間隔で3時間弱の配信に相当します。")
+                Picker("取得方法", selection: c.youtubeMode) {
+                    ForEach(YouTubeChatMode.allCases) { Text($0.label).tag($0) }
+                }
+                LabeledSlider(title: "最小間隔", value: c.youtubeMinPollSeconds, range: 2...30, step: 1, format: { "\(Int($0))秒" })
+                LabeledContent("本日の使用量") {
+                    Text("\(chat.youtubeUnitsToday) / 10,000 ユニット").monospacedDigit()
+                }
+                Text("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください（無料）。streamList はコメントがほぼリアルタイムで届き、1日の無料枠で約5.5時間、ポーリング（5秒間隔）は約2.8時間使えます。使用量は太平洋時間 0 時（日本時間 17 時）にリセットされます。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Twitch") {

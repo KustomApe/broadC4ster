@@ -191,6 +191,24 @@ struct ChatConfig: Codable, Equatable {
     var kickPusherKey = "34bf7a0ff419a2a775b9"
     var kickPusherCluster = "us2"
     var autoConnect = false
+    var youtubeMode: YouTubeChatMode = .auto
+
+    init() {}
+
+    // Missing keys fall back to defaults, so adding a field never resets saved settings.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ChatConfig()
+        youtubeVideo = try c.decodeIfPresent(String.self, forKey: .youtubeVideo) ?? d.youtubeVideo
+        youtubeMinPollSeconds = try c.decodeIfPresent(Double.self, forKey: .youtubeMinPollSeconds) ?? d.youtubeMinPollSeconds
+        twitchChannel = try c.decodeIfPresent(String.self, forKey: .twitchChannel) ?? d.twitchChannel
+        kickChannel = try c.decodeIfPresent(String.self, forKey: .kickChannel) ?? d.kickChannel
+        kickChatroomID = try c.decodeIfPresent(String.self, forKey: .kickChatroomID) ?? d.kickChatroomID
+        kickPusherKey = try c.decodeIfPresent(String.self, forKey: .kickPusherKey) ?? d.kickPusherKey
+        kickPusherCluster = try c.decodeIfPresent(String.self, forKey: .kickPusherCluster) ?? d.kickPusherCluster
+        autoConnect = try c.decodeIfPresent(Bool.self, forKey: .autoConnect) ?? d.autoConnect
+        youtubeMode = (try? c.decodeIfPresent(YouTubeChatMode.self, forKey: .youtubeMode)) ?? d.youtubeMode
+    }
 }
 
 struct RecordingConfig: Codable, Equatable {

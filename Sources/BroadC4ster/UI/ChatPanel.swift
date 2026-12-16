@@ -81,6 +81,13 @@ struct ChatPanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            if let info = chat.youtubeInfo {
+                Text("YouTube: \(info)").font(.caption2).foregroundStyle(.orange).lineLimit(3)
+            }
+            if chat.states[.youtube] == .connected {
+                Text("YouTube API 本日の使用量: \(chat.youtubeUnitsToday) / 10,000")
+                    .font(.caption2).foregroundStyle(chat.youtubeUnitsToday > 8_000 ? .red : .secondary)
+            }
             ForEach(Platform.allCases) { p in
                 if case .error(let msg) = chat.states[p] ?? .disconnected {
                     Text("\(p.displayName): \(msg)").font(.caption2).foregroundStyle(.red).lineLimit(3)

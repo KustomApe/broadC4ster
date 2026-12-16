@@ -5,6 +5,10 @@ final class ChatHub: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var states: [Platform: ConnectionState] = [:]
     @Published private(set) var spotlight: ChatMessage?
+    /// YouTube Data API units used today (Pacific Time day) and the last fetch-mode notice.
+    @Published private(set) var youtubeUnitsToday = YouTubeQuotaMeter.unitsToday
+    @Published private(set) var youtubeInfo: String?
+    private var quotaTimer: Timer?
 
     /// Called whenever messages or the spotlight change (feeds the stream overlay).
     var onMessagesChanged: (([ChatMessage]) -> Void)?
@@ -25,9 +29,13 @@ final class ChatHub: ObservableObject {
             { [weak self] s in Task { @MainActor in self?.states[p] = s } }
         }
         if !config.youtubeVideo.isEmpty {
-            clients[.youtube] = YouTubeChatClient(apiKey: youtubeAPIKey, video: config.youtubeVideo,
-                                                  minInterval: config.youtubeMinPollSeconds,
-                                                  onMessage: onMessage, onState: onState(.youtube))
+            youtubeInfo = nil
+            clients[.youtube] = YouTubeChatClient(
+                apiKey: youtubeAPIKey, video: config.youtubeVideo,
+                minInterval: config.youtubeMinPollSeconds, mode: config.youtubeMode,
+                onMessage: onMessage, onState: onState(.youtube),
+                onInfo: { [weak self] info in Task { @MainActor in self?.youtubeInfo = info } })
+            startQuotaTimer()
         }
         if !config.twitchChannel.isEmpty {
             clients[.twitch] = TwitchChatClient(channel: config.twitchChannel, onMessage: onMessage, onState: onState(.twitch))
@@ -40,9 +48,19 @@ final class ChatHub: ObservableObject {
         clients.values.forEach { $0.connect() }
     }
 
+    private func startQuotaTimer() {
+        quotaTimer?.invalidate()
+        quotaTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.youtubeUnitsToday = YouTubeQuotaMeter.unitsToday }
+        }
+    }
+
     func disconnectAll() {
         clients.values.forEach { $0.disconnect() }
         clients.removeAll()
+        quotaTimer?.invalidate()
+        quotaTimer = nil
+        youtubeUnitsToday = YouTubeQuotaMeter.unitsToday
         for p in Platform.allCases { states[p] = .disconnected }
     }
 
