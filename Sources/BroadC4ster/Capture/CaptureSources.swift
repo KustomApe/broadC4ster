@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import ScreenCaptureKit
+import Vision
 
 struct DeviceInfo: Identifiable, Hashable {
     let id: String
@@ -45,12 +46,43 @@ final class LatestImage: @unchecked Sendable {
 
 // MARK: - Camera
 
+/// A camera frame and, when background removal is on, the person mask made from that same frame.
+struct CameraFrame {
+    let image: CIImage
+    /// Grayscale mask (white = person) at its own resolution; nil when segmentation is off or failed.
+    let mask: CIImage?
+}
+
+final class LatestCameraFrame: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frame: CameraFrame?
+    func set(_ f: CameraFrame?) { lock.lock(); frame = f; lock.unlock() }
+    func get() -> CameraFrame? { lock.lock(); defer { lock.unlock() }; return frame }
+}
+
 final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let latest = LatestImage()
+    let latest = LatestCameraFrame()
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "broadc4ster.camera")
     private(set) var activeDeviceID: String?
     var onError: ((String) -> Void)?
+
+    private let segLock = NSLock()
+    private var segmentation: SegmentationQuality?
+    // Used only on `queue`. The sequence handler smooths the mask across frames.
+    private var sequenceHandler = VNSequenceRequestHandler()
+    private var request: VNGeneratePersonSegmentationRequest?
+
+    /// Turns person segmentation on (with a quality) or off (nil).
+    func setSegmentation(_ quality: SegmentationQuality?) {
+        segLock.lock(); segmentation = quality; segLock.unlock()
+    }
+
+    /// Width / height of the latest camera frame.
+    var aspect: CGFloat? {
+        guard let e = latest.get()?.image.extent, e.height > 0 else { return nil }
+        return e.width / e.height
+    }
 
     /// Starts (or switches) the camera. An empty id selects the default camera.
     func start(deviceID: String) {
@@ -92,7 +124,53 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        latest.set(CIImage(cvPixelBuffer: pb))
+        segLock.lock(); let quality = segmentation; segLock.unlock()
+        let mask = quality.flatMap { personMask(pb, quality: $0) }
+        latest.set(CameraFrame(image: CIImage(cvPixelBuffer: pb), mask: mask))
+    }
+
+    private func personMask(_ pb: CVPixelBuffer, quality: SegmentationQuality) -> CIImage? {
+        let level: VNGeneratePersonSegmentationRequest.QualityLevel
+        switch quality {
+        case .fast: level = .fast
+        case .balanced: level = .balanced
+        case .accurate: level = .accurate
+        }
+        if request == nil || request?.qualityLevel != level {
+            let r = VNGeneratePersonSegmentationRequest()
+            r.qualityLevel = level
+            r.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            request = r
+            sequenceHandler = VNSequenceRequestHandler()
+        }
+        guard let request else { return nil }
+        do {
+            try sequenceHandler.perform([request], on: pb)
+        } catch {
+            return nil
+        }
+        guard let out = request.results?.first?.pixelBuffer, let copy = Self.copy(out) else { return nil }
+        return CIImage(cvPixelBuffer: copy)
+    }
+
+    /// Vision may reuse its output buffer, so the mask is copied to stay paired with its frame.
+    private static func copy(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        var dst: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]] as CFDictionary
+        guard CVPixelBufferCreate(nil, w, h, CVPixelBufferGetPixelFormatType(src), attrs, &dst) == kCVReturnSuccess,
+              let dst else { return nil }
+        CVPixelBufferLockBaseAddress(src, .readOnly)
+        CVPixelBufferLockBaseAddress(dst, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(dst, [])
+            CVPixelBufferUnlockBaseAddress(src, .readOnly)
+        }
+        guard let s = CVPixelBufferGetBaseAddress(src), let d = CVPixelBufferGetBaseAddress(dst) else { return nil }
+        let sRow = CVPixelBufferGetBytesPerRow(src), dRow = CVPixelBufferGetBytesPerRow(dst)
+        let n = min(sRow, dRow)
+        for y in 0..<h { memcpy(d + y * dRow, s + y * sRow, n) }
+        return dst
     }
 }
 

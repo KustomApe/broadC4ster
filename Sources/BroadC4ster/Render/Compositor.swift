@@ -1,12 +1,13 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import ImageIO
 import Metal
 
 /// Builds one output frame from the background, the camera bubble and the overlay.
 /// All geometry is in output pixels with Core Image's bottom-left origin.
 struct Compositor {
     static func compose(video: VideoConfig, camera camCfg: CameraOverlayConfig,
-                        screen: CIImage?, camera: CIImage?, overlay: CIImage?) -> CIImage {
+                        screen: CIImage?, camera: CameraFrame?, overlay: CIImage?) -> CIImage {
         let W = CGFloat(video.width), H = CGFloat(video.height)
         let canvas = CGRect(x: 0, y: 0, width: W, height: H)
         var image = CIImage(color: video.backgroundColor.ciColor).cropped(to: canvas)
@@ -14,10 +15,16 @@ struct Compositor {
         switch video.background {
         case .screen:
             if let s = screen { image = fit(s, in: canvas, fill: false).composited(over: image) }
+        case .image:
+            if let bg = ImageCache.shared.image(atPath: video.backgroundImagePath) {
+                image = fit(bg, in: canvas, fill: video.backgroundImageFill).composited(over: image)
+            }
         case .camera:
             if let c = camera {
-                let src = camCfg.mirror ? mirrored(c) : c
-                image = fit(src, in: canvas, fill: true).composited(over: image)
+                if isCutOut(c, camCfg), let bg = ImageCache.shared.image(atPath: camCfg.backgroundImagePath) {
+                    image = fit(bg, in: canvas, fill: true).composited(over: image)
+                }
+                image = fit(cameraLayer(c, cfg: camCfg), in: canvas, fill: true).composited(over: image)
             }
         case .color:
             break
@@ -33,10 +40,12 @@ struct Compositor {
     }
 
     /// Frame of the camera bubble in normalized top-left coordinates (for hit testing in the preview).
-    static func bubbleRect(cfg: CameraOverlayConfig, video: VideoConfig) -> CGRect {
+    /// `cameraAspect` (width / height of the camera picture) matters only for the frameless shape.
+    static func bubbleRect(cfg: CameraOverlayConfig, video: VideoConfig, cameraAspect: CGFloat) -> CGRect {
         let H = Double(video.height), W = Double(video.width)
-        let d = H * cfg.size
-        return CGRect(x: cfg.centerX - d / W / 2, y: cfg.centerY - d / H / 2, width: d / W, height: d / H)
+        let size = bubbleSize(cfg: cfg, height: H, cameraAspect: cameraAspect)
+        let w = Double(size.width), h = Double(size.height)
+        return CGRect(x: cfg.centerX - w / W / 2, y: cfg.centerY - h / H / 2, width: w / W, height: h / H)
     }
 
     // MARK: helpers
@@ -59,52 +68,139 @@ struct Compositor {
             .cropped(to: rect)
     }
 
-    static func cameraBubble(_ cam: CIImage, cfg: CameraOverlayConfig, canvas: CGRect) -> CIImage {
-        let W = canvas.width, H = canvas.height
-        let d = max(8, (H * cfg.size).rounded())
-        let unit = H / 1080
-        let bw = max(0, cfg.borderWidth * unit)
+    /// Whether this frame is shown with its background removed.
+    static func isCutOut(_ frame: CameraFrame, _ cfg: CameraOverlayConfig) -> Bool {
+        cfg.removeBackground && frame.mask != nil
+    }
 
-        // 1. Crop a square from the camera (zoom + pan), scale to d×d.
-        var img = cfg.mirror ? mirrored(cam) : normalized(cam)
-        let w = img.extent.width, h = img.extent.height
-        let side = min(w, h) / max(1, cfg.zoom)
-        let maxPanX = (w - side) / 2, maxPanY = (h - side) / 2
-        let cx = w / 2 + cfg.panX * maxPanX
-        let cy = h / 2 - cfg.panY * maxPanY
-        let crop = CGRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side)
-        img = img.cropped(to: crop)
-            .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-            .transformed(by: CGAffineTransform(scaleX: d / side, y: d / side))
-            .cropped(to: CGRect(x: 0, y: 0, width: d, height: d))
-
-        // 2. Cut out the shape.
-        let mask = shape(cfg.shape, side: d, radiusFraction: cfg.cornerRadius, color: CIColor.white)
-        var bubble = img.applyingFilter("CIBlendWithAlphaMask", parameters: [
+    /// The camera picture at its own resolution, mirrored if set, with the background
+    /// made transparent when background removal is on.
+    static func cameraLayer(_ frame: CameraFrame, cfg: CameraOverlayConfig) -> CIImage {
+        let cam = normalized(frame.image)
+        guard cfg.removeBackground, let rawMask = frame.mask else {
+            return cfg.mirror ? mirrored(cam) : cam
+        }
+        let w = cam.extent.width, h = cam.extent.height
+        var mask = normalized(rawMask)
+        mask = mask.transformed(by: CGAffineTransform(scaleX: w / max(1, mask.extent.width),
+                                                      y: h / max(1, mask.extent.height)))
+        let sigma = cfg.edgeSoftness * Double(h) / 1080
+        if sigma > 0.05 {
+            mask = mask.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: cam.extent)
+        }
+        let person = cam.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: CIImage.empty(),
             kCIInputMaskImageKey: mask,
-        ])
+        ]).cropped(to: cam.extent)
+        return cfg.mirror ? mirrored(person) : person
+    }
 
-        // 3. Border ring (a slightly larger shape behind the image).
-        if bw > 0 {
-            let ring = shape(cfg.shape, side: d + bw * 2, radiusFraction: cfg.cornerRadius, color: cfg.borderColor.ciColor)
-                .transformed(by: CGAffineTransform(translationX: -bw, y: -bw))
-            bubble = bubble.composited(over: ring)
+    /// Size of the bubble in output pixels: a square, or the camera's aspect for the frameless shape.
+    static func bubbleSize(cfg: CameraOverlayConfig, height H: Double, cameraAspect: CGFloat) -> CGSize {
+        let d = max(8, (H * cfg.size).rounded())
+        guard cfg.shape == .free else { return CGSize(width: d, height: d) }
+        return CGSize(width: (d * Double(max(0.1, cameraAspect))).rounded(), height: d)
+    }
+
+    static func cameraBubble(_ frame: CameraFrame, cfg: CameraOverlayConfig, canvas: CGRect) -> CIImage {
+        let W = canvas.width, H = canvas.height
+        let unit = H / 1080
+        let bw = max(0, cfg.borderWidth * unit)
+        let free = cfg.shape == .free
+        let cutOut = isCutOut(frame, cfg)
+
+        // 1. Crop from the camera (zoom + pan): a square, or the whole frame's aspect when frameless.
+        var img = cameraLayer(frame, cfg: cfg)
+        let w = img.extent.width, h = img.extent.height
+        let size = bubbleSize(cfg: cfg, height: Double(H), cameraAspect: w / max(1, h))
+        let cropW = (free ? w : min(w, h)) / max(1, cfg.zoom)
+        let cropH = (free ? h : min(w, h)) / max(1, cfg.zoom)
+        let maxPanX = (w - cropW) / 2, maxPanY = (h - cropH) / 2
+        let cx = w / 2 + cfg.panX * maxPanX
+        let cy = h / 2 - cfg.panY * maxPanY
+        let crop = CGRect(x: cx - cropW / 2, y: cy - cropH / 2, width: cropW, height: cropH)
+        let rect = CGRect(origin: .zero, size: size)
+        img = img.cropped(to: crop)
+            .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+            .transformed(by: CGAffineTransform(scaleX: size.width / cropW, y: size.height / cropH))
+            .cropped(to: rect)
+
+        // 2. Image inserted behind the cut-out person.
+        var seeThrough = cutOut
+        if cutOut, let bg = ImageCache.shared.image(atPath: cfg.backgroundImagePath) {
+            img = img.composited(over: fit(bg, in: rect, fill: true))
+            seeThrough = false
         }
 
-        // 4. Drop shadow.
-        if cfg.shadow {
-            let s = d + bw * 2
-            let shadow = shape(cfg.shape, side: s, radiusFraction: cfg.cornerRadius, color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.55))
-                .transformed(by: CGAffineTransform(translationX: -bw, y: -bw - d * 0.025))
-                .applyingGaussianBlur(sigma: Double(d) * 0.03)
-            bubble = bubble.composited(over: shadow)
+        var bubble: CIImage
+        if free {
+            // 3a. Frameless: the outline and shadow follow the picture's own outline (the person when cut out).
+            bubble = img
+            if bw > 0 {
+                bubble = bubble.composited(over: silhouette(of: img, color: cfg.borderColor.ciColor, grow: bw))
+            }
+            if cfg.shadow {
+                let d = size.height
+                let shadow = silhouette(of: img, color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.55), grow: bw)
+                    .transformed(by: CGAffineTransform(translationX: 0, y: -d * 0.025))
+                    .applyingGaussianBlur(sigma: Double(d) * 0.03)
+                bubble = bubble.composited(over: shadow)
+            }
+        } else {
+            let d = size.width
+            // 3b. Cut out the shape.
+            let mask = shape(cfg.shape, side: d, radiusFraction: cfg.cornerRadius, color: CIColor.white)
+            bubble = img.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                kCIInputBackgroundImageKey: CIImage.empty(),
+                kCIInputMaskImageKey: mask,
+            ])
+
+            // Border ring (a slightly larger shape behind the image).
+            if bw > 0 {
+                var ring = shape(cfg.shape, side: d + bw * 2, radiusFraction: cfg.cornerRadius, color: cfg.borderColor.ciColor)
+                    .transformed(by: CGAffineTransform(translationX: -bw, y: -bw))
+                if seeThrough {
+                    // The inside is transparent, so leave only the ring itself.
+                    ring = ring.applyingFilter("CISourceOutCompositing", parameters: [kCIInputBackgroundImageKey: mask])
+                }
+                bubble = bubble.composited(over: ring)
+            }
+
+            // Drop shadow: of the person when the inside is transparent, else of the whole shape.
+            if cfg.shadow && seeThrough {
+                let shadow = silhouette(of: bubble, color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.55), grow: 0)
+                    .transformed(by: CGAffineTransform(translationX: 0, y: -d * 0.025))
+                    .applyingGaussianBlur(sigma: Double(d) * 0.03)
+                bubble = bubble.composited(over: shadow)
+            } else if cfg.shadow {
+                let s = d + bw * 2
+                let shadow = shape(cfg.shape, side: s, radiusFraction: cfg.cornerRadius, color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.55))
+                    .transformed(by: CGAffineTransform(translationX: -bw, y: -bw - d * 0.025))
+                    .applyingGaussianBlur(sigma: Double(d) * 0.03)
+                bubble = bubble.composited(over: shadow)
+            }
         }
 
-        // 5. Position (config y is from the top).
-        let px = W * cfg.centerX - d / 2
-        let py = H * (1 - cfg.centerY) - d / 2
+        // 4. Position (config y is from the top).
+        let px = W * cfg.centerX - size.width / 2
+        let py = H * (1 - cfg.centerY) - size.height / 2
         return bubble.transformed(by: CGAffineTransform(translationX: px.rounded(), y: py.rounded()))
+    }
+
+    /// A solid `color` in the shape of `image`'s alpha, grown outward by `grow` pixels.
+    static func silhouette(of image: CIImage, color: CIColor, grow: CGFloat) -> CIImage {
+        let area = image.extent.insetBy(dx: -grow - 1, dy: -grow - 1)
+        var mask = image
+        if grow >= 0.5 {
+            let f = CIFilter.morphologyMaximum()
+            f.inputImage = image
+            f.radius = Float(grow)
+            mask = f.outputImage ?? image
+        }
+        return CIImage(color: color).cropped(to: area).applyingFilter("CIBlendWithAlphaMask", parameters: [
+            kCIInputBackgroundImageKey: CIImage.empty(),
+            kCIInputMaskImageKey: mask.cropped(to: area),
+        ])
     }
 
     /// A filled shape of `side`×`side` at the origin with an anti-aliased edge.
@@ -125,7 +221,7 @@ struct Compositor {
             g.radius = Float(side * min(0.5, max(0, radiusFraction)))
             g.color = color
             return g.outputImage!.cropped(to: rect)
-        case .square:
+        case .square, .free:
             return CIImage(color: color).cropped(to: rect)
         }
     }
@@ -165,6 +261,8 @@ final class VideoPipeline: @unchecked Sendable {
     }
 
     func update(video: VideoConfig, camera: CameraOverlayConfig) {
+        let cameraShown = camera.enabled || video.background == .camera
+        cameraSource.setSegmentation(cameraShown && camera.removeBackground ? camera.segmentationQuality : nil)
         lock.lock()
         self.video = video
         self.camera = camera
@@ -233,5 +331,43 @@ final class VideoPipeline: @unchecked Sendable {
             lock.lock(); latestFrame = pb; lock.unlock()
             onFrame?(pb)
         }
+    }
+}
+
+/// Decoded still images for backgrounds, keyed by file path. Decoding happens once per path.
+final class ImageCache: @unchecked Sendable {
+    static let shared = ImageCache()
+    private let lock = NSLock()
+    private var images: [String: CIImage] = [:]
+    private var failed: Set<String> = []
+
+    func image(atPath path: String) -> CIImage? {
+        guard !path.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        if let i = images[path] { return i }
+        if failed.contains(path) { return nil }
+        guard let i = Self.load(path) else { failed.insert(path); return nil }
+        if images.count >= 8 { images.removeAll() }
+        images[path] = i
+        return i
+    }
+
+    /// Forgets a path so the file is read again (e.g. after picking the same file anew).
+    func invalidate(_ path: String) {
+        lock.lock(); images[path] = nil; failed.remove(path); lock.unlock()
+    }
+
+    private static func load(_ path: String) -> CIImage? {
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+        // Applies EXIF orientation, limits size to 4K and decodes now rather than on every frame.
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 3840,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return CIImage(cgImage: cg)
     }
 }

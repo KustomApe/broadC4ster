@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ControlPanel: View {
     var body: some View {
@@ -8,6 +10,7 @@ struct ControlPanel: View {
             CommentOverlayTab().tabItem { Text("コメント表示") }
             AudioTab().tabItem { Text("音声") }
             VoiceEffectsTab().tabItem { Text("音声エフェクト") }
+            BGMTab().tabItem { Text("BGM") }
         }
         .padding(8)
     }
@@ -36,6 +39,35 @@ struct LabeledSlider: View {
 
 private func percent(_ v: Double) -> String { "\(Int((v * 100).rounded()))%" }
 
+/// The chosen image file, with buttons to pick another or clear it.
+struct ImageFileField: View {
+    let title: String
+    @Binding var path: String
+
+    var body: some View {
+        HStack {
+            Text(title).frame(width: 96, alignment: .leading)
+            Text(path.isEmpty ? "未選択" : (path as NSString).lastPathComponent)
+                .lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(path.isEmpty ? .secondary : .primary)
+                .help(path)
+            Spacer(minLength: 4)
+            Button("選択…", action: choose)
+            if !path.isEmpty { Button("クリア") { path = "" } }
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        ImageCache.shared.invalidate(url.path)
+        path = url.path
+    }
+}
+
 // MARK: - Scene
 
 struct SceneTab: View {
@@ -55,6 +87,10 @@ struct SceneTab: View {
                         ForEach(engine.displays) { Text($0.name).tag($0.id) }
                     }
                     Toggle("マウスカーソルを表示", isOn: video.showCursor)
+                }
+                if settings.config.video.background == .image {
+                    ImageFileField(title: "画像", path: video.backgroundImagePath)
+                    Toggle("画面全体を埋める（はみ出す部分は切り取り）", isOn: video.backgroundImageFill)
                 }
                 ColorPicker("背景色", selection: Binding(
                     get: { settings.config.video.backgroundColor.color },
@@ -110,6 +146,21 @@ struct CameraTab: View {
                             get: { settings.config.camera.borderColor.color },
                             set: { settings.config.camera.borderColor = RGBAColor($0) }))
                         .labelsHidden()
+                    }
+
+                    Divider().padding(.vertical, 4)
+                    Toggle("人物の背景を透過（背景除去）", isOn: cam.removeBackground)
+                    if settings.config.camera.removeBackground {
+                        Picker("精度", selection: cam.segmentationQuality) {
+                            ForEach(SegmentationQuality.allCases) { Text($0.label).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        LabeledSlider(title: "境界のぼかし", value: cam.edgeSoftness, range: 0...10, step: 0.5,
+                                      format: { String(format: "%.1fpx", $0) })
+                        ImageFileField(title: "背景に挿入", path: cam.backgroundImagePath)
+                        Text("画像を選ばなければ背景は透明になります。形を「枠なし」にすると人物だけを画面に重ねられます。「高精度」は処理が重く、カクつく場合は「標準」に戻してください。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: 380)

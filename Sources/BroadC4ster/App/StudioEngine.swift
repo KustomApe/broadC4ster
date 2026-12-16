@@ -11,9 +11,12 @@ final class StudioEngine: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var systemLevel: Float = 0
+    @Published private(set) var bgmLevel: Float = 0
     @Published private(set) var liveTargets: [String] = []
     /// Processed microphone played to the output device. Not saved: it can feed back through speakers.
     @Published private(set) var isMonitoring = false
+    /// Width / height of the camera picture (for the frameless camera's handle in the preview).
+    @Published private(set) var cameraAspect: CGFloat = 16.0 / 9.0
 
     @Published private(set) var cameras: [DeviceInfo] = []
     @Published private(set) var microphones: [DeviceInfo] = []
@@ -22,6 +25,7 @@ final class StudioEngine: ObservableObject {
     let settings: SettingsStore
     let chat: ChatHub
     let preview = PreviewSink()
+    let bgm: BGMPlayer
 
     private let mixer = AudioMixer()
     private let camera = CameraSource()
@@ -41,6 +45,7 @@ final class StudioEngine: ObservableObject {
         self.settings = settings
         self.chat = chat
         mic = MicSource(sink: mixer.mic)
+        bgm = BGMPlayer(sink: mixer.bgm)
         screen = ScreenSource(audioSink: mixer.system)
         pipeline = VideoPipeline(camera: camera, screen: screen, overlay: overlay)
         let pipeline = self.pipeline
@@ -108,6 +113,8 @@ final class StudioEngine: ObservableObject {
                 guard let self else { return }
                 self.micLevel = self.mixer.takeMicPeak()
                 self.systemLevel = self.mixer.system.takePeak()
+                self.bgmLevel = self.mixer.bgm.takePeak()
+                if let a = self.camera.aspect, abs(a - self.cameraAspect) > 0.001 { self.cameraAspect = a }
             }
         }
 
@@ -131,6 +138,8 @@ final class StudioEngine: ObservableObject {
         pipeline.update(video: c.video, camera: c.camera)
         overlay.update(config: c.comments, canvas: CGSize(width: c.video.width, height: c.video.height))
         mixer.configure(c.audio)
+        mixer.configureBGM(c.bgm)
+        bgm.configure(c.bgm)
     }
 
     private func applySources(_ c: StudioConfig) {
@@ -223,6 +232,7 @@ final class StudioEngine: ObservableObject {
             isLive = true
             liveSince = Date()
             liveTargets = outputs.map(\.label)
+            if c.bgm.followLive && !bgm.isPlaying { bgm.resume() }
             stats = ""
             logLines = []
         } catch {
@@ -232,6 +242,7 @@ final class StudioEngine: ObservableObject {
 
     func stopLive() {
         streamer.stop()
+        if settings.config.bgm.followLive { bgm.stop() }
         isLive = false
         liveSince = nil
         liveTargets = []
@@ -240,6 +251,7 @@ final class StudioEngine: ObservableObject {
     func shutdown() {
         monitor.stop()
         streamer.stop()
+        bgm.stop()
         chat.disconnectAll()
     }
 

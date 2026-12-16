@@ -98,9 +98,15 @@ final class AudioRingBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var data: [Float] = []
     private var priming = true
-    private let primeFrames = 2_400          // 50 ms
-    private let maxFrames = 9_600            // 200 ms – drop beyond this to bound latency
+    private let primeFrames: Int
+    private let maxFrames: Int
     private(set) var peak: Float = 0
+
+    /// Defaults: start after 50 ms is buffered, drop beyond 200 ms to bound latency.
+    init(primeFrames: Int = 2_400, maxFrames: Int = 9_600) {
+        self.primeFrames = primeFrames
+        self.maxFrames = maxFrames
+    }
 
     func write(_ samples: [Float]) {
         var p: Float = 0
@@ -152,6 +158,8 @@ final class AudioMixer: @unchecked Sendable {
     /// Processed microphone (after effects and gain) for the headphone monitor.
     let monitor = AudioRingBuffer()
     let micEffects = VoiceEffectChain()
+    /// BGM arrives in larger chunks from an audio engine tap, so it gets a deeper buffer.
+    let bgm = AudioRingBuffer(primeFrames: 7_200, maxFrames: 24_000)
     private let lock = NSLock()
     /// Rendering is driven by the streamer while live and by an idle pump otherwise;
     /// this keeps the two from ever running the effect chain at the same time.
@@ -162,6 +170,18 @@ final class AudioMixer: @unchecked Sendable {
     private var _systemOn = false
     private var _monitorOn = false
     private var micPeak: Float = 0
+    private var _bgmGain: Float = 0.35
+    private var _ducking = true
+    private var _duckLevel: Float = 0.35
+    // Ducking state, used only inside render().
+    private var duck: Float = 1
+    private var duckHoldFrames = 0
+
+    func configureBGM(_ c: BGMConfig) {
+        lock.lock()
+        _bgmGain = Float(c.volume); _ducking = c.ducking; _duckLevel = Float(c.duckLevel)
+        lock.unlock()
+    }
 
     func configure(_ c: AudioConfig) {
         lock.lock()
@@ -188,9 +208,11 @@ final class AudioMixer: @unchecked Sendable {
         renderLock.lock(); defer { renderLock.unlock() }
         lock.lock()
         let mg = _micOn ? _micGain : 0, sg = _systemOn ? _systemGain : 0, monitorOn = _monitorOn
+        let bgmGain = _bgmGain, ducking = _ducking && mg > 0, duckLevel = _duckLevel
         lock.unlock()
         var a = mic.read(frames: frames)
         let b = system.read(frames: frames)
+        let m = bgm.read(frames: frames)
         var peak: Float = 0
         if mg > 0 {
             micEffects.process(&a)
@@ -202,10 +224,28 @@ final class AudioMixer: @unchecked Sendable {
         if monitorOn { monitor.write(mg > 0 ? a : [Float](repeating: 0, count: a.count)) }
         lock.lock(); micPeak = max(micPeak * 0.8, peak); lock.unlock()
 
-        var out = [Float](repeating: 0, count: frames * 2)
-        for i in 0..<out.count {
-            out[i] = max(-1, min(1, (mg > 0 ? a[i] : 0) + b[i] * sg))
+        // Ducking: while the mic carries speech, ease the BGM down to `duckLevel`;
+        // after 0.6 s of quiet, bring it back up slowly.
+        let rate = Float(AudioFormat.sampleRate)
+        if ducking && peak > 0.06 {
+            duckHoldFrames = Int(0.6 * rate)
+        } else {
+            duckHoldFrames = max(0, duckHoldFrames - frames)
         }
+        let target: Float = ducking && duckHoldFrames > 0 ? duckLevel : 1
+        let step: Float = target < duck ? 1 / (0.08 * rate) : 1 / (0.8 * rate)  // per frame
+
+        var out = [Float](repeating: 0, count: frames * 2)
+        var d = duck
+        for f in 0..<frames {
+            d = d < target ? min(target, d + step) : max(target, d - step)
+            let g = bgmGain * d
+            for c in 0..<2 {
+                let i = f * 2 + c
+                out[i] = max(-1, min(1, (mg > 0 ? a[i] : 0) + b[i] * sg + m[i] * g))
+            }
+        }
+        duck = d
         return out
     }
 }

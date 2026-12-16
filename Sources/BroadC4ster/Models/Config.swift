@@ -96,12 +96,13 @@ struct DestinationConfig: Codable, Equatable {
 }
 
 enum BackgroundSource: String, Codable, CaseIterable, Identifiable {
-    case screen, camera, color
+    case screen, camera, image, color
     var id: String { rawValue }
     var label: String {
         switch self {
         case .screen: return "画面キャプチャ"
         case .camera: return "カメラ（全画面）"
+        case .image: return "画像"
         case .color: return "単色"
         }
     }
@@ -109,12 +110,28 @@ enum BackgroundSource: String, Codable, CaseIterable, Identifiable {
 
 enum CameraShape: String, Codable, CaseIterable, Identifiable {
     case circle, roundedRect, square
+    /// No frame: the whole camera picture, so a person cut out by background removal stands free.
+    case free
     var id: String { rawValue }
     var label: String {
         switch self {
         case .circle: return "円"
         case .roundedRect: return "角丸"
         case .square: return "四角"
+        case .free: return "枠なし"
+        }
+    }
+}
+
+/// Vision person segmentation quality. Higher is sharper but slower.
+enum SegmentationQuality: String, Codable, CaseIterable, Identifiable {
+    case fast, balanced, accurate
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .fast: return "速度優先"
+        case .balanced: return "標準"
+        case .accurate: return "高精度"
         }
     }
 }
@@ -140,6 +157,46 @@ struct CameraOverlayConfig: Codable, Equatable {
     /// Corner radius for the rounded shape, as a fraction of the side (0...0.5).
     var cornerRadius = 0.18
     var shadow = true
+    /// Cut the person out of the camera picture (Vision person segmentation).
+    var removeBackground = false
+    var segmentationQuality: SegmentationQuality = .balanced
+    /// Blur of the cut-out edge in pixels at 1080p.
+    var edgeSoftness = 2.0
+    /// Image shown behind the cut-out person; empty leaves the background transparent.
+    var backgroundImagePath = ""
+}
+
+extension CameraOverlayConfig {
+    // Decodes settings saved by older versions, which lack the newer keys.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CameraOverlayConfig()
+        enabled = c.value(.enabled, d.enabled)
+        deviceID = c.value(.deviceID, d.deviceID)
+        shape = c.value(.shape, d.shape)
+        size = c.value(.size, d.size)
+        centerX = c.value(.centerX, d.centerX)
+        centerY = c.value(.centerY, d.centerY)
+        zoom = c.value(.zoom, d.zoom)
+        panX = c.value(.panX, d.panX)
+        panY = c.value(.panY, d.panY)
+        mirror = c.value(.mirror, d.mirror)
+        borderWidth = c.value(.borderWidth, d.borderWidth)
+        borderColor = c.value(.borderColor, d.borderColor)
+        cornerRadius = c.value(.cornerRadius, d.cornerRadius)
+        shadow = c.value(.shadow, d.shadow)
+        removeBackground = c.value(.removeBackground, d.removeBackground)
+        segmentationQuality = c.value(.segmentationQuality, d.segmentationQuality)
+        edgeSoftness = c.value(.edgeSoftness, d.edgeSoftness)
+        backgroundImagePath = c.value(.backgroundImagePath, d.backgroundImagePath)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// The value for `key`, or `fallback` when it is missing or unreadable.
+    func value<T: Decodable>(_ key: Key, _ fallback: T) -> T {
+        (try? decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
 }
 
 struct CommentOverlayConfig: Codable, Equatable {
@@ -172,6 +229,29 @@ struct VideoConfig: Codable, Equatable {
     var displayID: UInt32 = 0
     var showCursor = true
     var backgroundColor = RGBAColor(r: 0.08, g: 0.09, b: 0.12)
+    /// Image used when `background == .image`.
+    var backgroundImagePath = ""
+    /// true: fill the frame (cropping the image); false: fit the whole image.
+    var backgroundImageFill = true
+}
+
+extension VideoConfig {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = VideoConfig()
+        width = c.value(.width, d.width)
+        height = c.value(.height, d.height)
+        fps = c.value(.fps, d.fps)
+        bitrateKbps = c.value(.bitrateKbps, d.bitrateKbps)
+        audioBitrateKbps = c.value(.audioBitrateKbps, d.audioBitrateKbps)
+        encoder = c.value(.encoder, d.encoder)
+        background = c.value(.background, d.background)
+        displayID = c.value(.displayID, d.displayID)
+        showCursor = c.value(.showCursor, d.showCursor)
+        backgroundColor = c.value(.backgroundColor, d.backgroundColor)
+        backgroundImagePath = c.value(.backgroundImagePath, d.backgroundImagePath)
+        backgroundImageFill = c.value(.backgroundImageFill, d.backgroundImageFill)
+    }
 }
 
 struct AudioConfig: Codable, Equatable {
@@ -337,6 +417,50 @@ struct RecordingConfig: Codable, Equatable {
         ?? NSHomeDirectory() + "/Movies"
 }
 
+enum BGMRepeat: String, Codable, CaseIterable, Identifiable {
+    case all, one, off
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: return "全曲リピート"
+        case .one: return "1曲リピート"
+        case .off: return "リピートなし"
+        }
+    }
+}
+
+struct BGMConfig: Codable, Equatable {
+    /// Audio file paths, in playlist order.
+    var tracks: [String] = []
+    /// BGM level in the stream.
+    var volume = 0.35
+    /// BGM level on this Mac's speakers / headphones (not in the stream).
+    var monitorVolume = 0.5
+    var repeatMode: BGMRepeat = .all
+    var shuffle = false
+    /// Lower the BGM in the stream while the mic picks up speech.
+    var ducking = true
+    /// BGM level while ducked, relative to `volume`.
+    var duckLevel = 0.35
+    /// Start playing when going live and stop when the stream ends.
+    var followLive = false
+}
+
+extension BGMConfig {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = BGMConfig()
+        tracks = c.value(.tracks, d.tracks)
+        volume = c.value(.volume, d.volume)
+        monitorVolume = c.value(.monitorVolume, d.monitorVolume)
+        repeatMode = c.value(.repeatMode, d.repeatMode)
+        shuffle = c.value(.shuffle, d.shuffle)
+        ducking = c.value(.ducking, d.ducking)
+        duckLevel = c.value(.duckLevel, d.duckLevel)
+        followLive = c.value(.followLive, d.followLive)
+    }
+}
+
 struct StudioConfig: Codable, Equatable {
     var destinations: [Platform: DestinationConfig] = Dictionary(
         uniqueKeysWithValues: Platform.allCases.map { ($0, DestinationConfig(serverURL: $0.defaultServer)) }
@@ -347,10 +471,28 @@ struct StudioConfig: Codable, Equatable {
     var comments = CommentOverlayConfig()
     var chat = ChatConfig()
     var recording = RecordingConfig()
+    var bgm = BGMConfig()
     var ffmpegPath = ""
 
     func destination(_ p: Platform) -> DestinationConfig {
         destinations[p] ?? DestinationConfig(serverURL: p.defaultServer)
+    }
+}
+
+extension StudioConfig {
+    // Sections missing from settings saved by older versions keep their defaults.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = StudioConfig()
+        destinations = c.value(.destinations, d.destinations)
+        video = c.value(.video, d.video)
+        audio = c.value(.audio, d.audio)
+        camera = c.value(.camera, d.camera)
+        comments = c.value(.comments, d.comments)
+        chat = c.value(.chat, d.chat)
+        recording = c.value(.recording, d.recording)
+        bgm = c.value(.bgm, d.bgm)
+        ffmpegPath = c.value(.ffmpegPath, d.ffmpegPath)
     }
 }
 

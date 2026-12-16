@@ -81,7 +81,7 @@ struct PreviewPane: View {
             let origin = CGPoint(x: (geo.size.width - fitW) / 2, y: (geo.size.height - fitH) / 2)
             let cam = settings.config.camera
             let showHandle = cam.enabled && v.background != .camera
-            let r = Compositor.bubbleRect(cfg: cam, video: v)
+            let r = Compositor.bubbleRect(cfg: cam, video: v, cameraAspect: engine.cameraAspect)
             let handle = CGRect(x: origin.x + r.minX * fitW, y: origin.y + r.minY * fitH,
                                 width: r.width * fitW, height: r.height * fitH)
 
@@ -91,6 +91,8 @@ struct PreviewPane: View {
                     Group {
                         if cam.shape == .circle {
                             Circle().strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        } else if cam.shape == .free {
+                            Rectangle().strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
                         } else {
                             RoundedRectangle(cornerRadius: cam.shape == .roundedRect ? handle.width * cam.cornerRadius : 0)
                                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
