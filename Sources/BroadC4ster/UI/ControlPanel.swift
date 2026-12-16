@@ -7,6 +7,7 @@ struct ControlPanel: View {
             CameraTab().tabItem { Text("カメラ（円抜き）") }
             CommentOverlayTab().tabItem { Text("コメント表示") }
             AudioTab().tabItem { Text("音声") }
+            VoiceEffectsTab().tabItem { Text("音声エフェクト") }
         }
         .padding(8)
     }
@@ -221,7 +222,7 @@ struct AudioTab: View {
                     ForEach(engine.microphones) { Text($0.name).tag($0.id) }
                 }
                 LabeledSlider(title: "マイク音量", value: a.micGain, range: 0...3, format: percent)
-                LevelMeter(level: settings.config.audio.micEnabled ? engine.micLevel * Float(settings.config.audio.micGain) : 0)
+                LevelMeter(level: settings.config.audio.micEnabled ? engine.micLevel : 0)
             }
             .frame(maxWidth: 380)
 
@@ -236,5 +237,99 @@ struct AudioTab: View {
             Spacer()
         }
         .padding(8)
+    }
+}
+
+// MARK: - Voice effects
+
+struct VoiceEffectsTab: View {
+    @EnvironmentObject var settings: SettingsStore
+    @EnvironmentObject var engine: StudioEngine
+
+    var body: some View {
+        let e = $settings.config.audio.effects
+        let on = settings.config.audio.effects.enabled
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 16) {
+                    Toggle("マイクにエフェクトをかける", isOn: e.enabled).toggleStyle(.switch)
+                    Toggle("モニター（ヘッドホンで確認）", isOn: Binding(
+                        get: { engine.isMonitoring }, set: { engine.setMonitoring($0) }))
+                    LevelMeter(level: settings.config.audio.micEnabled ? engine.micLevel : 0).frame(maxWidth: 220)
+                    Spacer()
+                }
+                HStack {
+                    Text("プリセット").foregroundStyle(.secondary)
+                    ForEach(VoicePreset.allCases) { p in
+                        Button(p.label) { p.apply(to: &settings.config.audio.effects) }
+                    }
+                }
+                if engine.isMonitoring {
+                    Text("スピーカーで聴くとハウリングします。ヘッドホンを使ってください。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+
+                HStack(alignment: .top, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("音質補正").font(.headline)
+                        Toggle("ローカット（低い雑音を除去）", isOn: e.highPassEnabled)
+                        if settings.config.audio.effects.highPassEnabled {
+                            LabeledSlider(title: "周波数", value: e.highPassHz, range: 40...300, step: 5,
+                                          format: { "\(Int($0))Hz" })
+                        }
+                        Toggle("ノイズゲート（無音時の雑音を消す）", isOn: e.noiseGateEnabled)
+                        if settings.config.audio.effects.noiseGateEnabled {
+                            LabeledSlider(title: "しきい値", value: e.noiseGateThresholdDb, range: -80 ... -10, step: 1,
+                                          format: { "\(Int($0))dB" })
+                        }
+                        Toggle("コンプレッサー（音量をそろえる）", isOn: e.compressorEnabled)
+                        if settings.config.audio.effects.compressorEnabled {
+                            LabeledSlider(title: "しきい値", value: e.compressorThresholdDb, range: -50...0, step: 1,
+                                          format: { "\(Int($0))dB" })
+                            LabeledSlider(title: "比率", value: e.compressorRatio, range: 1...12, step: 0.5,
+                                          format: { String(format: "%.1f:1", $0) })
+                            LabeledSlider(title: "持ち上げ", value: e.compressorMakeupDb, range: 0...20, step: 0.5,
+                                          format: { String(format: "+%.1fdB", $0) })
+                        }
+                        Toggle("リミッター（音割れ防止）", isOn: e.limiterEnabled)
+                    }
+                    .frame(maxWidth: 380)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("ボイスチェンジャー・空間").font(.headline)
+                        Toggle("ピッチ（声の高さ）", isOn: e.pitchEnabled)
+                        if settings.config.audio.effects.pitchEnabled {
+                            LabeledSlider(title: "半音", value: e.pitchSemitones, range: -12...12, step: 1,
+                                          format: { String(format: "%+d", Int($0)) })
+                        }
+                        Toggle("ロボット", isOn: e.robotEnabled)
+                        if settings.config.audio.effects.robotEnabled {
+                            LabeledSlider(title: "変調", value: e.robotHz, range: 20...200, step: 1,
+                                          format: { "\(Int($0))Hz" })
+                        }
+                        Toggle("無線・電話", isOn: e.radioEnabled)
+                        Toggle("エコー（やまびこ）", isOn: e.echoEnabled)
+                        if settings.config.audio.effects.echoEnabled {
+                            LabeledSlider(title: "間隔", value: e.echoDelayMs, range: 50...1000, step: 10,
+                                          format: { "\(Int($0))ms" })
+                            LabeledSlider(title: "繰り返し", value: e.echoFeedback, range: 0...0.9, format: percent)
+                            LabeledSlider(title: "量", value: e.echoMix, range: 0...1, format: percent)
+                        }
+                        Toggle("リバーブ（残響）", isOn: e.reverbEnabled)
+                        if settings.config.audio.effects.reverbEnabled {
+                            LabeledSlider(title: "部屋の広さ", value: e.reverbRoomSize, range: 0...1, format: percent)
+                            LabeledSlider(title: "量", value: e.reverbMix, range: 0...1, format: percent)
+                        }
+                    }
+                    .frame(maxWidth: 440)
+                }
+                .disabled(!on)
+                .opacity(on ? 1 : 0.5)
+
+                Text("エフェクトはマイクにだけかかります（システム音声には影響しません）。モニターは約0.1秒遅れて聞こえます。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(8)
+        }
     }
 }

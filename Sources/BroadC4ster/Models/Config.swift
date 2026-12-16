@@ -180,6 +180,126 @@ struct AudioConfig: Codable, Equatable {
     var micGain = 1.0
     var systemAudioEnabled = false
     var systemGain = 0.8
+    var effects = VoiceEffectsConfig()
+
+    init() {}
+
+    // Missing keys fall back to defaults, so adding a field never resets saved settings.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AudioConfig()
+        micEnabled = try c.decodeIfPresent(Bool.self, forKey: .micEnabled) ?? d.micEnabled
+        micDeviceID = try c.decodeIfPresent(String.self, forKey: .micDeviceID) ?? d.micDeviceID
+        micGain = try c.decodeIfPresent(Double.self, forKey: .micGain) ?? d.micGain
+        systemAudioEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemAudioEnabled) ?? d.systemAudioEnabled
+        systemGain = try c.decodeIfPresent(Double.self, forKey: .systemGain) ?? d.systemGain
+        effects = try c.decodeIfPresent(VoiceEffectsConfig.self, forKey: .effects) ?? d.effects
+    }
+}
+
+/// Effects applied to the microphone before it is mixed.
+struct VoiceEffectsConfig: Codable, Equatable {
+    var enabled = false
+
+    // Clean-up
+    var highPassEnabled = true
+    var highPassHz = 90.0
+    var noiseGateEnabled = false
+    var noiseGateThresholdDb = -45.0
+    var compressorEnabled = false
+    var compressorThresholdDb = -20.0
+    var compressorRatio = 3.0
+    var compressorMakeupDb = 4.0
+    var limiterEnabled = true
+
+    // Voice changer / space
+    var pitchEnabled = false
+    var pitchSemitones = 0.0
+    var robotEnabled = false
+    var robotHz = 50.0
+    var radioEnabled = false
+    var echoEnabled = false
+    var echoDelayMs = 280.0
+    var echoFeedback = 0.35
+    var echoMix = 0.35
+    var reverbEnabled = false
+    var reverbRoomSize = 0.6
+    var reverbMix = 0.3
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = VoiceEffectsConfig()
+        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) throws -> T {
+            try c.decodeIfPresent(T.self, forKey: k) ?? fallback
+        }
+        enabled = try v(.enabled, d.enabled)
+        highPassEnabled = try v(.highPassEnabled, d.highPassEnabled)
+        highPassHz = try v(.highPassHz, d.highPassHz)
+        noiseGateEnabled = try v(.noiseGateEnabled, d.noiseGateEnabled)
+        noiseGateThresholdDb = try v(.noiseGateThresholdDb, d.noiseGateThresholdDb)
+        compressorEnabled = try v(.compressorEnabled, d.compressorEnabled)
+        compressorThresholdDb = try v(.compressorThresholdDb, d.compressorThresholdDb)
+        compressorRatio = try v(.compressorRatio, d.compressorRatio)
+        compressorMakeupDb = try v(.compressorMakeupDb, d.compressorMakeupDb)
+        limiterEnabled = try v(.limiterEnabled, d.limiterEnabled)
+        pitchEnabled = try v(.pitchEnabled, d.pitchEnabled)
+        pitchSemitones = try v(.pitchSemitones, d.pitchSemitones)
+        robotEnabled = try v(.robotEnabled, d.robotEnabled)
+        robotHz = try v(.robotHz, d.robotHz)
+        radioEnabled = try v(.radioEnabled, d.radioEnabled)
+        echoEnabled = try v(.echoEnabled, d.echoEnabled)
+        echoDelayMs = try v(.echoDelayMs, d.echoDelayMs)
+        echoFeedback = try v(.echoFeedback, d.echoFeedback)
+        echoMix = try v(.echoMix, d.echoMix)
+        reverbEnabled = try v(.reverbEnabled, d.reverbEnabled)
+        reverbRoomSize = try v(.reverbRoomSize, d.reverbRoomSize)
+        reverbMix = try v(.reverbMix, d.reverbMix)
+    }
+}
+
+/// One-click starting points. They change only the voice-changer / space effects
+/// (except `clean`, which sets up the clean-up stages) and turn the chain on.
+enum VoicePreset: String, CaseIterable, Identifiable {
+    case clean, natural, high, low, robot, radio, echo, hall
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .clean: "配信向けクリーン"
+        case .natural: "地声"
+        case .high: "高い声"
+        case .low: "低い声"
+        case .robot: "ロボット"
+        case .radio: "無線・電話"
+        case .echo: "エコー"
+        case .hall: "ホール"
+        }
+    }
+
+    func apply(to e: inout VoiceEffectsConfig) {
+        e.enabled = true
+        if self == .clean {
+            e.highPassEnabled = true; e.highPassHz = 90
+            e.noiseGateEnabled = true; e.noiseGateThresholdDb = -45
+            e.compressorEnabled = true; e.compressorThresholdDb = -20; e.compressorRatio = 3; e.compressorMakeupDb = 4
+            e.limiterEnabled = true
+            return
+        }
+        e.pitchEnabled = false; e.robotEnabled = false; e.radioEnabled = false
+        e.echoEnabled = false; e.reverbEnabled = false
+        switch self {
+        case .clean, .natural: break
+        case .high: e.pitchEnabled = true; e.pitchSemitones = 5
+        case .low: e.pitchEnabled = true; e.pitchSemitones = -5
+        case .robot: e.robotEnabled = true; e.robotHz = 50
+        case .radio: e.radioEnabled = true
+        case .echo: e.echoEnabled = true; e.echoDelayMs = 280; e.echoFeedback = 0.35; e.echoMix = 0.35
+        case .hall: e.reverbEnabled = true; e.reverbRoomSize = 0.8; e.reverbMix = 0.35
+        }
+    }
 }
 
 struct ChatConfig: Codable, Equatable {

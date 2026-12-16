@@ -149,28 +149,62 @@ final class AudioRingBuffer: @unchecked Sendable {
 final class AudioMixer: @unchecked Sendable {
     let mic = AudioRingBuffer()
     let system = AudioRingBuffer()
+    /// Processed microphone (after effects and gain) for the headphone monitor.
+    let monitor = AudioRingBuffer()
+    let micEffects = VoiceEffectChain()
     private let lock = NSLock()
+    /// Rendering is driven by the streamer while live and by an idle pump otherwise;
+    /// this keeps the two from ever running the effect chain at the same time.
+    private let renderLock = NSLock()
     private var _micGain: Float = 1
     private var _systemGain: Float = 1
     private var _micOn = true
     private var _systemOn = false
+    private var _monitorOn = false
+    private var micPeak: Float = 0
 
     func configure(_ c: AudioConfig) {
         lock.lock()
         _micGain = Float(c.micGain); _systemGain = Float(c.systemGain)
         _micOn = c.micEnabled; _systemOn = c.systemAudioEnabled
         lock.unlock()
+        micEffects.configure(c.effects)
+    }
+
+    func setMonitoring(_ on: Bool) {
+        lock.lock(); _monitorOn = on; lock.unlock()
+        monitor.reset()
+    }
+
+    /// Peak of the microphone as it goes out (after effects and gain), decaying on each read.
+    func takeMicPeak() -> Float {
+        lock.lock(); defer { lock.unlock() }
+        let p = micPeak
+        micPeak *= 0.5
+        return p
     }
 
     func render(frames: Int) -> [Float] {
+        renderLock.lock(); defer { renderLock.unlock() }
         lock.lock()
-        let mg = _micOn ? _micGain : 0, sg = _systemOn ? _systemGain : 0
+        let mg = _micOn ? _micGain : 0, sg = _systemOn ? _systemGain : 0, monitorOn = _monitorOn
         lock.unlock()
-        let a = mic.read(frames: frames)
+        var a = mic.read(frames: frames)
         let b = system.read(frames: frames)
+        var peak: Float = 0
+        if mg > 0 {
+            micEffects.process(&a)
+            for i in 0..<a.count {
+                a[i] *= mg
+                peak = max(peak, abs(a[i]))
+            }
+        }
+        if monitorOn { monitor.write(mg > 0 ? a : [Float](repeating: 0, count: a.count)) }
+        lock.lock(); micPeak = max(micPeak * 0.8, peak); lock.unlock()
+
         var out = [Float](repeating: 0, count: frames * 2)
         for i in 0..<out.count {
-            out[i] = max(-1, min(1, a[i] * mg + b[i] * sg))
+            out[i] = max(-1, min(1, (mg > 0 ? a[i] : 0) + b[i] * sg))
         }
         return out
     }

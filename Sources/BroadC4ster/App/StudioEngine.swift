@@ -12,6 +12,8 @@ final class StudioEngine: ObservableObject {
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var systemLevel: Float = 0
     @Published private(set) var liveTargets: [String] = []
+    /// Processed microphone played to the output device. Not saved: it can feed back through speakers.
+    @Published private(set) var isMonitoring = false
 
     @Published private(set) var cameras: [DeviceInfo] = []
     @Published private(set) var microphones: [DeviceInfo] = []
@@ -28,6 +30,8 @@ final class StudioEngine: ObservableObject {
     private let overlay = CommentOverlayRenderer()
     private let pipeline: VideoPipeline
     private let streamer: FFmpegStreamer
+    private let monitor: AudioMonitor
+    private let idlePump: AudioIdlePump
     private var cancellables = Set<AnyCancellable>()
     private var screenTask: Task<Void, Never>?
     private var meterTimer: Timer?
@@ -42,6 +46,9 @@ final class StudioEngine: ObservableObject {
         let pipeline = self.pipeline
         streamer = FFmpegStreamer(mixer: mixer, frameProvider: { pipeline.latest() })
         pipeline.onFrame = { [preview] pb in preview.enqueue(pb) }
+        monitor = AudioMonitor(source: mixer.monitor)
+        let streamer = self.streamer
+        idlePump = AudioIdlePump(mixer: mixer, isStreaming: { streamer.isRunning })
     }
 
     func bootstrap() {
@@ -54,6 +61,7 @@ final class StudioEngine: ObservableObject {
         camera.onError = report
         mic.onError = report
         screen.onError = report
+        monitor.onError = report
 
         streamer.onStats = { [weak self] s in Task { @MainActor in self?.stats = s } }
         streamer.onLog = { [weak self] s in
@@ -92,12 +100,13 @@ final class StudioEngine: ObservableObject {
 
         overlay.start()
         pipeline.start()
+        idlePump.start()
         refreshDevices()
 
         meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.micLevel = self.mixer.mic.takePeak()
+                self.micLevel = self.mixer.takeMicPeak()
                 self.systemLevel = self.mixer.system.takePeak()
             }
         }
@@ -144,6 +153,15 @@ final class StudioEngine: ObservableObject {
         } else if !needScreen && screen.current != nil {
             screenTask = Task { [screen] in await screen.stop() }
         }
+    }
+
+    // MARK: Audio monitor
+
+    func setMonitoring(_ on: Bool) {
+        mixer.setMonitoring(on)
+        if on { monitor.start() } else { monitor.stop() }
+        isMonitoring = on && monitor.isRunning
+        if !isMonitoring { mixer.setMonitoring(false) }
     }
 
     // MARK: Chat
@@ -220,6 +238,7 @@ final class StudioEngine: ObservableObject {
     }
 
     func shutdown() {
+        monitor.stop()
         streamer.stop()
         chat.disconnectAll()
     }
