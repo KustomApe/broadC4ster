@@ -1,8 +1,9 @@
 class Broadc4ster < Formula
   desc "Multistreaming studio for YouTube, Twitch and Kick (macOS)"
   homepage "https://github.com/KustomApe/broadC4ster"
-  url "https://github.com/KustomApe/broadC4ster/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "ee9245411ef308db9d5d20cff396dd4fd90d2adb77af28fc0b51efde581d9bc0"
+  url "https://github.com/KustomApe/broadC4ster.git",
+      tag:      "@tag@",
+      revision: "@revision@"
   head "https://github.com/KustomApe/broadC4ster.git", branch: "master"
 
   depends_on "rust" => :build
@@ -32,6 +33,9 @@ class Broadc4ster < Formula
 
       macOS asks the terminal app for camera, microphone and screen-recording
       permission the first time. After allowing screen recording, restart the terminal.
+
+      For the app with its own icon in /Applications, install the cask instead:
+        brew uninstall --formula broadc4ster && brew install --cask broadc4ster
     EOS
   end
 
