@@ -44,7 +44,8 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("BroadC4ster")
             .with_inner_size([1400.0, 880.0])
-            .with_min_inner_size([1060.0, 680.0]),
+            .with_min_inner_size([1060.0, 680.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon.png")).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native("BroadC4ster", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))

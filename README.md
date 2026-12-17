@@ -1,65 +1,51 @@
-# BroadC4ster
+<div align="center">
+    <img src="./packaging/icon.png" alt="BroadC4ster icon" width="112" height="112">
+    <h1>BroadC4ster</h1>
+    <p><strong>YouTube・Twitch・Kick へ同時配信できる macOS 向けの配信スタジオ。Rust 製。</strong></p>
+    <p>
+        <a href="./docs/guide.md">使い方</a> ·
+        <a href="https://github.com/KustomApe/broadC4ster/releases/latest">ダウンロード</a> ·
+        <a href="./docs/development.md">開発</a> ·
+        <a href="./docs/releasing.md">リリース</a>
+    </p>
+</div>
 
-YouTube / Twitch / Kick へ**同時配信**できる macOS 用配信アプリ（Rust / egui）。
+## できること
 
-## インストール（Homebrew）
+- **マルチ配信**: 1 回のエンコード (VideoToolbox H.264 + AAC) で YouTube・Twitch・Kick に同時送信。1 つが落ちてもほかは継続。ローカル録画 (.mkv) も同時に可能。
+- **カメラのワイプ**: 円・角丸・四角・枠なし。サイズ、位置、ズーム、切り抜き位置、ミラー、枠線、影。プレビュー上でドラッグして移動。
+- **人物の背景除去**: Vision の人物セグメンテーションでカメラの背景を透過。人物の後ろに好きな画像を入れるか、透明のまま重ねられます。「枠なし」では枠線と影が人物の輪郭に沿います。
+- **コメント表示**: 3 サービスのチャットを 1 つのパネルにまとめて表示 (YouTube は streamList でほぼリアルタイム)。配信画面へのオーバーレイと、ダブルクリックで大きく出すスポットライト。
+- **背景**: 画面キャプチャ (ScreenCaptureKit、自分のウィンドウは自動で除外)・カメラ全画面・画像・単色。
+- **音声**: マイクとシステム音声 (PC の音) のミックス。マイクにローカット・ノイズゲート・コンプレッサー・リミッター、ボイスチェンジャー、エコー・リバーブ。プリセットとヘッドホンモニター付き。
+- **BGM**: プレイリスト、曲間の途切れない再生、リピート・シャッフル・シーク。配信に乗せる音量と自分に聞こえる音量を別々に調整。話している間は自動で音量を下げ、配信の開始・停止に合わせて再生。
+- **ストリームキーの確認**: 入力した時点でキーの形式をチェック。配信先がキーを拒否したり接続できなかったりしたら、どのサービスで何が起きたかを表示。
+- **出力**: 720p・1080p・1440p・縦型 1080×1920、30 / 60 fps。
+
+## インストール
+
 ```sh
-brew install kustomape/tap/broadc4ster
-broadc4ster
+brew tap kustomape/tap
+brew trust kustomape/tap
+brew install --cask broadc4ster                    # ビルド済みの .app (ffmpeg も入ります)
+brew install --formula kustomape/tap/broadc4ster   # またはソースからビルド (ターミナルから起動)
 ```
-ffmpeg も依存として自動で入ります。ターミナルから起動するため、カメラ・マイク・**画面収録**の許可はターミナルアプリに対して求められます（画面収録を許可したらターミナルを再起動）。
 
-## 機能
-- **マルチ配信**: 1回のエンコード（VideoToolbox H.264 + AAC）で YouTube・Twitch・Kick に同時送信。1つが落ちても他は継続。ローカル録画（.mkv）も同時に可能
-- **カメラ円抜き（ワイプ）**: 円 / 角丸 / 四角 / 枠なし、サイズ・位置・ズーム・切り抜き位置・ミラー・枠線（太さ/色）・影。プレビュー上でドラッグして移動
-- **人物の背景透過（背景除去）**: Vision の人物セグメンテーションでカメラの背景を透過。透過した部分に好きな画像を挿入するか、透明のまま画面に重ねられます。形を「枠なし」にすると人物だけが浮かび、枠線と影は人物の輪郭に沿います。精度（速度優先 / 標準 / 高精度）と境界のぼかしを調整可能
-- **コメント表示**: 3プラットフォームのチャットを1つのパネルに統合（YouTube は streamList でほぼリアルタイム、使えない場合はポーリングに自動切り替え）。配信画面へのオーバーレイ（位置・幅・文字サイズ・背景の濃さ・表示時間・最大数）
-- **スポットライト**: コメントをダブルクリックすると、配信画面の上部に大きく表示
-- **背景**: 画面キャプチャ（ScreenCaptureKit、自アプリは自動で除外）/ カメラ全画面 / 画像 / 単色
-- **音声**: マイク + システム音声（PC音）のミックス、レベルメーター
-- **音声エフェクト**: マイクにローカット・ノイズゲート・コンプレッサー・リミッター、ボイスチェンジャー（ピッチ・ロボット・無線）、エコー・リバーブ。プリセットとヘッドホンモニター付き
-- **BGM**: プレイリスト（ファイル/フォルダの追加、ドラッグ&ドロップ、並べ替え）、ギャップレス再生、全曲/1曲リピート・シャッフル、シーク。配信に乗せる音量と自分に聞こえる音量を別々に調整。話している間は自動で BGM を下げるダッキング、配信の開始・停止に連動した再生
-- 出力: 720p / 1080p / 1440p / 縦型 1080×1920、30/60fps
+Homebrew 7 以降は公式以外の tap を `brew trust` で信頼するまで読み込みません。更新は `brew upgrade` です。
 
-## ソースからビルド
-必要なもの: macOS 14 以降、Rust（`brew install rust`）、Xcode または Command Line Tools、`brew install ffmpeg`
+Cask は Apple silicon の Mac (macOS 14 Sonoma 以降) が必要です。[最新リリース](https://github.com/KustomApe/broadC4ster/releases/latest)の ZIP からも入れられます (ffmpeg は `brew install ffmpeg` で別に入れてください)。Formula から Cask に切り替えるときは、先に `brew uninstall --formula broadc4ster` を実行してください。設定とストリームキーはそのまま引き継がれます。
+
+初回起動時にカメラ・マイク・画面収録の許可を求められます。画面収録を許可したらアプリを一度終了して起動し直してください。Formula で入れてターミナルから起動した場合は、許可はターミナルアプリに対して求められます。
+
+> ビルド済みの .app はアドホック署名です。Cask はインストール時に quarantine 属性を外します。ZIP から入れて Gatekeeper に「開けません」と止められた場合は `xattr -dr com.apple.quarantine /Applications/BroadC4ster.app` を実行してください ([リリース](./docs/releasing.md))。
+
+## ソースから
+
 ```sh
-cargo build --release
-./target/release/broadc4ster
-cargo test                      # 単体テスト
-cargo test -- --ignored         # ffmpeg で実エンコード・BGM デコード、Vision、描画の確認（BROADC4STER_PNG=out.png で画像出力）
+cargo run --release              # 実行 (ffmpeg が必要: brew install ffmpeg)
+cargo test                       # テスト (-- --ignored で ffmpeg・Vision・BGM の実ファイルを使う確認)
+scripts/bundle.sh                # build/BroadC4ster.app を作成
+scripts/package.sh               # dist/ に ZIP と SHA-256
 ```
-設定は `~/Library/Application Support/BroadC4ster/config.json`、ストリームキーと API キーはキーチェーン（Swift 版と同じ項目なので引き継がれます）。
 
-### 構成
-| 部分 | 実装 |
-|---|---|
-| UI | eframe / egui |
-| 画面・システム音声 | ScreenCaptureKit（`screencapturekit` クレート） |
-| カメラ | ffmpeg の avfoundation 入力（RGBA で読み込み）。背景除去は Vision（`objc2-vision`）の人物セグメンテーション |
-| マイク・モニター | cpal（Core Audio）。音声エフェクトは自前の DSP（ローカット / ゲート / コンプ / ピッチ / ロボット / 無線 / エコー / リバーブ / リミッター） |
-| BGM | symphonia でデコード（mp3 / m4a / wav / flac / aiff / ogg）、48 kHz に変換してミキサーとローカル再生へ |
-| 合成・コメント描画 | tiny-skia + cosmic-text（CPU） |
-| エンコード・配信 | ffmpeg 1プロセス（映像は stdin、音声は名前付きパイプ、tee で全配信先へ） |
-| チャット | tokio + tokio-tungstenite（Twitch IRC / Kick Pusher）、reqwest（YouTube Data API） |
-
-### Homebrew のリリース手順
-1. `Cargo.toml` と `packaging/macos/Info.plist` のバージョンを上げ、`git tag vX.Y.Z && git push --tags`
-2. `curl -L https://github.com/KustomApe/broadC4ster/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256`
-3. `packaging/homebrew/broadc4ster.rb` の `url` と `sha256` を更新し、tap リポジトリ `KustomApe/homebrew-tap` の `Formula/broadc4ster.rb` にコピー
-
-`brew install --HEAD kustomape/tap/broadc4ster` で master から直接ビルドもできます。
-
-## 設定（⌘,）
-| タブ | 内容 |
-|---|---|
-| 配信先 | 各サービスのサーバーURLとストリームキー（キーチェーンに保存）。キーは入力した時点で形式をチェックし（URL や空白、短すぎる値は配信を止め、各サービスの通常の形と違えば警告）、「表示」で中身を確認できます。配信先がキーを拒否したり接続できなかったりした場合は、どのサービスで何が起きたかを表示します。Kick は自分のダッシュボードにある Stream URL を貼り付けてください |
-| チャット | YouTube: Data API v3 のAPIキー + 配信URL、取得方法（自動 / streamList / ポーリング）、本日の使用量 / Twitch: チャンネル名（ログイン不要）/ Kick: チャンネル名 |
-| 映像 | 解像度、fps、エンコーダ、ビットレート |
-| 詳細 | ffmpeg のパス、ffmpeg のログ（キーは伏せ字） |
-
-ショートカット: ⇧⌘L 配信開始/停止、⇧⌘T テストコメント、⌘, 設定、⌥Space BGM 再生/一時停止（BGM タブ表示中）
-
-## 注意
-- YouTube のチャット取得は API の割り当て（1日 10,000 ユニット、太平洋時間 0 時にリセット）を使います。streamList なら約5.5時間、ポーリング（5秒間隔）なら約2.8時間分です。最小間隔を長くすると長時間の配信でも足ります
-- Kick のチャットは非公式の Pusher WebSocket を使っています。Kick がキーを変えると切れることがあるため、その場合は 設定 → チャット → Pusher 接続設定 でキーを更新してください
+構成は [net4nalyzer](https://github.com/KustomApe/net4nalyzer) にならい、packaging/ に Info.plist・アイコン・Homebrew の Cask と Formula、scripts/ にビルド用のスクリプトを置いています。詳しくは [開発](./docs/development.md) を参照してください。
