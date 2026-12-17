@@ -3,6 +3,7 @@ mod chat;
 mod config;
 mod engine;
 mod keychain;
+mod keycheck;
 mod render;
 mod streamer;
 mod ui;

@@ -3,6 +3,7 @@
 use super::App;
 use super::controls::stepped;
 use crate::config::Platform;
+use crate::keycheck::{self, KeyCheck};
 use crate::streamer::find_ffmpeg;
 use eframe::egui::{self, Color32, RichText};
 
@@ -54,6 +55,33 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
     });
 }
 
+/// Stream key input with a show/hide toggle and an immediate format check.
+fn stream_key_field(ui: &mut egui::Ui, p: Platform, key: &mut String) {
+    let id = ui.scope_id().with(("stream_key_revealed", p.display_name()));
+    let mut revealed = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        ui.add_sized([150.0, 18.0], egui::Label::new("ストリームキー"));
+        let button = ui.small_button(if revealed { "隠す" } else { "表示" })
+            .on_hover_text(if revealed { "キーを隠す" } else { "キーを表示して確認する" });
+        if button.clicked() {
+            revealed = !revealed;
+        }
+        let mut edit = egui::TextEdit::singleline(key).password(!revealed).desired_width(f32::INFINITY);
+        if revealed {
+            edit = edit.font(egui::TextStyle::Monospace);
+        }
+        ui.add(edit);
+    });
+    ui.data_mut(|d| d.insert_temp(id, revealed));
+    let (text, color) = match keycheck::check(key, p) {
+        KeyCheck::Empty => return,
+        KeyCheck::Ok => ("✔ キーの形式は正しそうです".to_string(), Color32::from_rgb(80, 200, 120)),
+        KeyCheck::Warning(m) => (format!("⚠ {m}"), Color32::from_rgb(255, 165, 0)),
+        KeyCheck::Invalid(m) => (format!("✖ {m}"), Color32::from_rgb(255, 90, 90)),
+    };
+    ui.label(RichText::new(text).small().color(color));
+}
+
 fn destinations(app: &mut App, ui: &mut egui::Ui) {
     ui.add_enabled_ui(!app.engine.is_live, |ui| {
         if app.engine.is_live {
@@ -64,7 +92,7 @@ fn destinations(app: &mut App, ui: &mut egui::Ui) {
                 let d = app.config.destinations.get_mut(p);
                 ui.checkbox(&mut d.enabled, format!("{} に配信する", p.display_name()));
                 field(ui, "サーバーURL", &mut d.server_url, false);
-                field(ui, "ストリームキー", app.secrets.stream_key_mut(p), true);
+                stream_key_field(ui, p, app.secrets.stream_key_mut(p));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(p.key_help()).small().weak());
                     if ui.small_button("既定のURLに戻す").clicked() {

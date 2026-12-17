@@ -8,6 +8,7 @@ use crate::capture::mic::{self, MicSource};
 use crate::capture::screen::{self, DisplayInfo, ScreenSettings, ScreenSource};
 use crate::chat::ChatHub;
 use crate::config::{BackgroundSource, Platform, Secrets, StudioConfig};
+use crate::keycheck::{self, KeyCheck};
 use crate::render::VideoPipeline;
 use crate::render::overlay::OverlayRenderer;
 use crate::streamer::{self, Output, Parameters, Streamer, StreamerEvent};
@@ -21,6 +22,9 @@ pub struct Engine {
     pub log_lines: Vec<String>,
     pub last_error: Option<String>,
     pub live_targets: Vec<String>,
+    /// Destinations of the current session, used to explain ffmpeg errors.
+    diagnostics: keycheck::Diagnostics,
+    destination_failures: Vec<String>,
     pub mic_level: f32,
     pub system_level: f32,
     pub bgm_level: f32,
@@ -74,6 +78,8 @@ impl Engine {
             log_lines: Vec::new(),
             last_error: None,
             live_targets: Vec::new(),
+            diagnostics: keycheck::Diagnostics::default(),
+            destination_failures: Vec::new(),
             mic_level: 0.0,
             system_level: 0.0,
             bgm_level: 0.0,
@@ -157,6 +163,10 @@ impl Engine {
             match ev {
                 StreamerEvent::Stats(s) => self.stats = s,
                 StreamerEvent::Log(s) => {
+                    // One destination failed while the others keep streaming: say which one and why.
+                    if let Some(msg) = self.diagnostics.feed(&s).filter(|_| self.is_live) {
+                        self.report_destination_failure(msg);
+                    }
                     self.log_lines.push(s);
                     let excess = self.log_lines.len().saturating_sub(200);
                     self.log_lines.drain(..excess);
@@ -167,8 +177,19 @@ impl Engine {
                     self.live_since = None;
                     self.live_targets.clear();
                     if was_live && code != 0 && code != 255 {
-                        self.last_error = Some(format!("配信が停止しました (ffmpeg 終了コード {code})\n{tail}"));
+                        let mut reasons = std::mem::take(&mut self.destination_failures);
+                        for r in self.diagnostics.explain_all(tail.lines()) {
+                            if !reasons.contains(&r) {
+                                reasons.push(r);
+                            }
+                        }
+                        self.last_error = Some(if reasons.is_empty() {
+                            format!("配信が停止しました (ffmpeg 終了コード {code})\n{tail}")
+                        } else {
+                            format!("配信を開始できませんでした。\n\n{}", reasons.join("\n\n"))
+                        });
                     }
+                    self.destination_failures.clear();
                 }
             }
         }
@@ -245,18 +266,27 @@ impl Engine {
         };
         let mut outputs = Vec::new();
         let mut keys = Vec::new();
+        let mut targets = Vec::new();
         for p in Platform::ALL {
             let d = c.destinations.get(p);
             if !d.enabled {
                 continue;
             }
             let key = secrets.stream_key(p).trim();
-            if key.is_empty() {
-                self.last_error = Some(format!("{} のストリームキーが未設定です（設定 → 配信先）", p.display_name()));
-                return;
+            match keycheck::check(key, p) {
+                KeyCheck::Empty => {
+                    self.last_error = Some(format!("{} のストリームキーが未設定です（設定 → 配信先）", p.display_name()));
+                    return;
+                }
+                KeyCheck::Invalid(why) => {
+                    self.last_error = Some(format!("{} のストリームキーが正しくありません: {why}", p.display_name()));
+                    return;
+                }
+                KeyCheck::Ok | KeyCheck::Warning(_) => {}
             }
             let server = d.server_url.trim().trim_end_matches('/');
             outputs.push(Output { label: p.display_name().into(), url: format!("{server}/{key}"), format: "flv".into() });
+            targets.push(keycheck::Target { label: p.display_name().into(), server: server.to_string() });
             keys.push(key.to_string());
         }
         if c.recording.enabled {
@@ -271,6 +301,8 @@ impl Engine {
         }
         let labels = outputs.iter().map(|o| o.label.clone()).collect();
         let params = Parameters { ffmpeg_path: ffmpeg, video: c.video.clone(), outputs, secrets: keys };
+        self.diagnostics = keycheck::Diagnostics::new(targets);
+        self.destination_failures.clear();
         match self.streamer.start(params, self.pipeline.latest.clone(), self.mixer.clone(), self.wake.clone()) {
             Ok(()) => {
                 self.is_live = true;
@@ -284,6 +316,18 @@ impl Engine {
             }
             Err(e) => self.last_error = Some(format!("配信を開始できません: {e}")),
         }
+    }
+
+    fn report_destination_failure(&mut self, msg: String) {
+        if self.destination_failures.contains(&msg) {
+            return;
+        }
+        self.destination_failures.push(msg);
+        let mut text = self.destination_failures.join("\n\n");
+        if self.live_targets.len() > 1 {
+            text.push_str("\n\n（ほかの配信先への送信は続いています）");
+        }
+        self.last_error = Some(text);
     }
 
     pub fn stop_live(&mut self, c: &StudioConfig) {
