@@ -22,7 +22,7 @@ struct DestinationsSettings: View {
                 Section {
                     Toggle("\(p.displayName) に配信する", isOn: settings.destination(p).enabled)
                     TextField("サーバーURL", text: settings.destination(p).serverURL)
-                    SecureField("ストリームキー", text: settings.key(for: p))
+                    StreamKeyField(platform: p, key: settings.key(for: p))
                     HStack {
                         Text(p.keyHelp).font(.caption).foregroundStyle(.secondary)
                         Spacer()
@@ -49,6 +49,48 @@ struct DestinationsSettings: View {
         }
         .formStyle(.grouped)
         .disabled(engine.isLive)
+    }
+}
+
+/// Stream key input with a show/hide toggle and an immediate format check.
+struct StreamKeyField: View {
+    let platform: Platform
+    @Binding var key: String
+    @State private var revealed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Group {
+                    if revealed {
+                        TextField("ストリームキー", text: $key)
+                            .font(.system(.body, design: .monospaced))
+                    } else {
+                        SecureField("ストリームキー", text: $key)
+                    }
+                }
+                Button {
+                    revealed.toggle()
+                } label: {
+                    Image(systemName: revealed ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.borderless)
+                .help(revealed ? "キーを隠す" : "キーを表示して確認する")
+            }
+            switch StreamKeyCheck.check(key, for: platform) {
+            case .empty:
+                EmptyView()
+            case .ok:
+                Label("キーの形式は正しそうです", systemImage: "checkmark.circle.fill")
+                    .font(.caption).foregroundStyle(.green)
+            case .warning(let m):
+                Label(m, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            case .invalid(let m):
+                Label(m, systemImage: "xmark.octagon.fill")
+                    .font(.caption).foregroundStyle(.red)
+            }
+        }
     }
 }
 

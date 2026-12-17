@@ -40,6 +40,9 @@ final class StudioEngine: ObservableObject {
     private var screenTask: Task<Void, Never>?
     private var meterTimer: Timer?
     private var bootstrapped = false
+    /// Destinations of the current session, used to explain ffmpeg errors.
+    private var diagnosticTargets: [StreamDiagnostics.Target] = []
+    private var destinationFailures: [String] = []
 
     init(settings: SettingsStore, chat: ChatHub) {
         self.settings = settings
@@ -74,6 +77,10 @@ final class StudioEngine: ObservableObject {
                 guard let self else { return }
                 self.logLines.append(s)
                 if self.logLines.count > 200 { self.logLines.removeFirst(self.logLines.count - 200) }
+                // One destination failed while the others keep streaming: say which one and why.
+                if self.isLive, let msg = StreamDiagnostics.explain(s, targets: self.diagnosticTargets) {
+                    self.reportDestinationFailure(msg)
+                }
             }
         }
         streamer.onExit = { [weak self] code, tail in
@@ -84,8 +91,18 @@ final class StudioEngine: ObservableObject {
                 self.liveSince = nil
                 self.liveTargets = []
                 if wasLive && code != 0 && code != 255 {
-                    self.lastError = "配信が停止しました (ffmpeg 終了コード \(code))\n\(tail)"
+                    var reasons = self.destinationFailures
+                    for r in StreamDiagnostics.explainAll(tail.components(separatedBy: "\n"),
+                                                          targets: self.diagnosticTargets) where !reasons.contains(r) {
+                        reasons.append(r)
+                    }
+                    if reasons.isEmpty {
+                        self.lastError = "配信が停止しました (ffmpeg 終了コード \(code))\n\(tail)"
+                    } else {
+                        self.lastError = "配信を開始できませんでした。\n\n" + reasons.joined(separator: "\n\n")
+                    }
                 }
+                self.destinationFailures = []
             }
         }
 
@@ -201,18 +218,26 @@ final class StudioEngine: ObservableObject {
             return
         }
         var outputs: [FFmpegStreamer.Output] = []
+        var targets: [StreamDiagnostics.Target] = []
         var secrets: [String] = []
         for p in Platform.allCases {
             let d = c.destination(p)
             guard d.enabled else { continue }
             let key = (settings.streamKeys[p] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else {
+            switch StreamKeyCheck.check(key, for: p) {
+            case .empty:
                 lastError = "\(p.displayName) のストリームキーが未設定です（設定 → 配信先）"
                 return
+            case .invalid(let why):
+                lastError = "\(p.displayName) のストリームキーが正しくありません: \(why)"
+                return
+            case .ok, .warning:
+                break
             }
             var server = d.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             while server.hasSuffix("/") { server.removeLast() }
             outputs.append(.init(label: p.displayName, url: "\(server)/\(key)", format: "flv"))
+            targets.append(.init(label: p.displayName, server: server))
             secrets.append(key)
         }
         if c.recording.enabled {
@@ -228,6 +253,8 @@ final class StudioEngine: ObservableObject {
         }
 
         do {
+            diagnosticTargets = targets
+            destinationFailures = []
             try streamer.start(.init(ffmpegPath: ffmpeg, video: c.video, outputs: outputs, secrets: secrets))
             isLive = true
             liveSince = Date()
@@ -238,6 +265,13 @@ final class StudioEngine: ObservableObject {
         } catch {
             lastError = "配信を開始できません: \(error.localizedDescription)"
         }
+    }
+
+    private func reportDestinationFailure(_ msg: String) {
+        guard !destinationFailures.contains(msg) else { return }
+        destinationFailures.append(msg)
+        lastError = destinationFailures.joined(separator: "\n\n")
+            + (liveTargets.count > 1 ? "\n\n（ほかの配信先への送信は続いています）" : "")
     }
 
     func stopLive() {
