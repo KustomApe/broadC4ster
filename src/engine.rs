@@ -1,6 +1,8 @@
 //! Owns the capture sources, render pipeline, overlay and streamer, and applies settings to them.
 
 use crate::capture::audio::AudioMixer;
+use crate::capture::bgm::BgmPlayer;
+use crate::capture::output::AudioOutput;
 use crate::capture::camera::{self, CameraSource};
 use crate::capture::mic::{self, MicSource};
 use crate::capture::screen::{self, DisplayInfo, ScreenSettings, ScreenSource};
@@ -21,12 +23,18 @@ pub struct Engine {
     pub live_targets: Vec<String>,
     pub mic_level: f32,
     pub system_level: f32,
+    pub bgm_level: f32,
+    /// Width / height of the camera picture (for the frameless camera's handle in the preview).
+    pub camera_aspect: f32,
 
     pub cameras: Vec<String>,
     pub microphones: Vec<String>,
     pub displays: Vec<DisplayInfo>,
 
     pub mixer: Arc<AudioMixer>,
+    /// Headphone monitor and locally heard BGM.
+    pub output: AudioOutput,
+    pub bgm: BgmPlayer,
     pub camera: CameraSource,
     mic: MicSource,
     screen: ScreenSource,
@@ -50,9 +58,15 @@ impl Engine {
         let mixer = Arc::new(AudioMixer::default());
         let camera = CameraSource::new(err_tx.clone());
         let mic = MicSource::new(mixer.clone(), err_tx.clone());
-        let screen = ScreenSource::new(mixer.clone(), err_tx);
+        let screen = ScreenSource::new(mixer.clone(), err_tx.clone());
+        let output = AudioOutput::new(mixer.clone(), err_tx);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let bgm = BgmPlayer::start(mixer.clone(), output.local.clone(), wake.clone());
+        mixer.start_idle_pump();
+        let w = wake.clone();
+        let wake_fn = move || w();
         let overlay = OverlayRenderer::start();
-        let pipeline = VideoPipeline::start(screen.latest.clone(), camera.latest.clone(), overlay.image_handle(), wake.clone());
+        let pipeline = VideoPipeline::start(screen.latest.clone(), camera.latest.clone(), overlay.image_handle(), wake_fn);
         Engine {
             is_live: false,
             live_since: None,
@@ -62,10 +76,14 @@ impl Engine {
             live_targets: Vec::new(),
             mic_level: 0.0,
             system_level: 0.0,
+            bgm_level: 0.0,
+            camera_aspect: 16.0 / 9.0,
             cameras: Vec::new(),
             microphones: Vec::new(),
             displays: Vec::new(),
             mixer,
+            output,
+            bgm,
             camera,
             mic,
             screen,
@@ -73,7 +91,7 @@ impl Engine {
             pipeline,
             streamer: Streamer::new(),
             errors,
-            wake: Arc::new(wake),
+            wake,
             applied_visual: None,
             applied_sources: None,
             pending_sources: None,
@@ -95,8 +113,13 @@ impl Engine {
         // Visual settings apply instantly.
         if self.applied_visual.as_ref() != Some(config) {
             self.pipeline.update(&config.video, &config.camera);
+            let shown = config.camera.enabled || config.video.background == BackgroundSource::Camera;
+            *self.camera.segmentation.lock().unwrap() = (shown && config.camera.remove_background)
+                .then_some((config.camera.segmentation_quality, config.camera.edge_softness));
             self.overlay.update_config(&config.comments, (config.video.width, config.video.height));
             self.mixer.configure(&config.audio);
+            self.mixer.configure_bgm(&config.bgm);
+            self.bgm.configure(&config.bgm);
             self.applied_visual = Some(config.clone());
         }
         // Device changes are debounced.
@@ -126,6 +149,7 @@ impl Engine {
             self.overlay_spotlight = spot;
         }
 
+        self.update_output();
         while let Ok(e) = self.errors.try_recv() {
             self.last_error = Some(e);
         }
@@ -149,10 +173,30 @@ impl Engine {
             }
         }
         if self.last_meter.elapsed() >= Duration::from_millis(100) {
-            self.mic_level = self.mixer.mic.take_peak();
+            self.mic_level = self.mixer.take_mic_peak();
             self.system_level = self.mixer.system.take_peak();
+            self.bgm_level = self.mixer.bgm.take_peak();
+            if let Some(f) = self.camera.latest.get() {
+                self.camera_aspect = f.width() as f32 / f.height().max(1) as f32;
+            }
             self.last_meter = Instant::now();
         }
+    }
+
+    /// Plays the processed microphone to the output device. Not saved: it can feed back through speakers.
+    pub fn set_monitoring(&mut self, on: bool) {
+        self.output.set_monitoring(on);
+        self.update_output();
+    }
+
+    pub fn is_monitoring(&self) -> bool {
+        self.output.is_monitoring()
+    }
+
+    /// The output device runs only while something is to be heard locally.
+    fn update_output(&mut self) {
+        let needed = self.output.is_monitoring() || self.bgm.is_playing();
+        self.output.ensure(needed);
     }
 
     fn apply_sources(&mut self, c: &StudioConfig) {
@@ -190,7 +234,7 @@ impl Engine {
     // MARK: Live
 
     pub fn toggle_live(&mut self, c: &StudioConfig, secrets: &Secrets) {
-        if self.is_live { self.stop_live() } else { self.start_live(c, secrets) }
+        if self.is_live { self.stop_live(c) } else { self.start_live(c, secrets) }
     }
 
     pub fn start_live(&mut self, c: &StudioConfig, secrets: &Secrets) {
@@ -232,6 +276,9 @@ impl Engine {
                 self.is_live = true;
                 self.live_since = Some(Instant::now());
                 self.live_targets = labels;
+                if c.bgm.follow_live && !self.bgm.is_playing() {
+                    self.bgm.resume();
+                }
                 self.stats.clear();
                 self.log_lines.clear();
             }
@@ -239,14 +286,19 @@ impl Engine {
         }
     }
 
-    pub fn stop_live(&mut self) {
+    pub fn stop_live(&mut self, c: &StudioConfig) {
         self.streamer.stop();
+        if c.bgm.follow_live {
+            self.bgm.stop();
+        }
         self.is_live = false;
         self.live_since = None;
         self.live_targets.clear();
     }
 
     pub fn shutdown(&mut self) {
+        self.bgm.stop();
+        self.output.ensure(false);
         self.streamer.stop_and_wait();
         self.camera.stop();
         self.mic.stop();

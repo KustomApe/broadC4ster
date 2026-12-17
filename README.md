@@ -11,9 +11,9 @@ ffmpeg も依存として自動で入ります。ターミナルから起動す�
 
 ## 機能
 - **マルチ配信**: 1回のエンコード（VideoToolbox H.264 + AAC）で YouTube・Twitch・Kick に同時送信。1つが落ちても他は継続。ローカル録画（.mkv）も同時に可能
-- **カメラ円抜き（ワイプ）**: 円 / 角丸 / 四角、サイズ・位置・ズーム・切り抜き位置・ミラー・枠線（太さ/色）・影。プレビュー上でドラッグして移動
+- **カメラ円抜き（ワイプ）**: 円 / 角丸 / 四角 / 枠なし、サイズ・位置・ズーム・切り抜き位置・ミラー・枠線（太さ/色）・影。プレビュー上でドラッグして移動
 - **人物の背景透過（背景除去）**: Vision の人物セグメンテーションでカメラの背景を透過。透過した部分に好きな画像を挿入するか、透明のまま画面に重ねられます。形を「枠なし」にすると人物だけが浮かび、枠線と影は人物の輪郭に沿います。精度（速度優先 / 標準 / 高精度）と境界のぼかしを調整可能
-- **コメント表示**: 3プラットフォームのチャットを1つのパネルに統合。配信画面へのオーバーレイ（位置・幅・文字サイズ・背景の濃さ・表示時間・最大数）
+- **コメント表示**: 3プラットフォームのチャットを1つのパネルに統合（YouTube は streamList でほぼリアルタイム、使えない場合はポーリングに自動切り替え）。配信画面へのオーバーレイ（位置・幅・文字サイズ・背景の濃さ・表示時間・最大数）
 - **スポットライト**: コメントをダブルクリックすると、配信画面の上部に大きく表示
 - **背景**: 画面キャプチャ（ScreenCaptureKit、自アプリは自動で除外）/ カメラ全画面 / 画像 / 単色
 - **音声**: マイク + システム音声（PC音）のミックス、レベルメーター
@@ -29,7 +29,7 @@ ffmpeg も依存として自動で入ります。ターミナルから起動す�
 cargo build --release
 ./target/release/broadc4ster
 cargo test                      # 単体テスト
-cargo test -- --ignored         # ffmpeg で実エンコード / コメント描画の確認（BROADC4STER_PNG=out.png で画像出力）
+cargo test -- --ignored         # ffmpeg で実エンコード・BGM デコード、Vision、描画の確認（BROADC4STER_PNG=out.png で画像出力）
 ```
 設定は `~/Library/Application Support/BroadC4ster/config.json`、ストリームキーと API キーはキーチェーン（Swift 版と同じ項目なので引き継がれます）。
 
@@ -38,8 +38,9 @@ cargo test -- --ignored         # ffmpeg で実エンコード / コメント描
 |---|---|
 | UI | eframe / egui |
 | 画面・システム音声 | ScreenCaptureKit（`screencapturekit` クレート） |
-| カメラ | ffmpeg の avfoundation 入力（RGBA で読み込み） |
-| マイク | cpal（Core Audio） |
+| カメラ | ffmpeg の avfoundation 入力（RGBA で読み込み）。背景除去は Vision（`objc2-vision`）の人物セグメンテーション |
+| マイク・モニター | cpal（Core Audio）。音声エフェクトは自前の DSP（ローカット / ゲート / コンプ / ピッチ / ロボット / 無線 / エコー / リバーブ / リミッター） |
+| BGM | symphonia でデコード（mp3 / m4a / wav / flac / aiff / ogg）、48 kHz に変換してミキサーとローカル再生へ |
 | 合成・コメント描画 | tiny-skia + cosmic-text（CPU） |
 | エンコード・配信 | ffmpeg 1プロセス（映像は stdin、音声は名前付きパイプ、tee で全配信先へ） |
 | チャット | tokio + tokio-tungstenite（Twitch IRC / Kick Pusher）、reqwest（YouTube Data API） |
@@ -55,12 +56,12 @@ cargo test -- --ignored         # ffmpeg で実エンコード / コメント描
 | タブ | 内容 |
 |---|---|
 | 配信先 | 各サービスのサーバーURLとストリームキー（キーチェーンに保存）。Kick は自分のダッシュボードにある Stream URL を貼り付けてください |
-| チャット | YouTube: Data API v3 のAPIキー + 配信URL / Twitch: チャンネル名（ログイン不要）/ Kick: チャンネル名 |
+| チャット | YouTube: Data API v3 のAPIキー + 配信URL、取得方法（自動 / streamList / ポーリング）、本日の使用量 / Twitch: チャンネル名（ログイン不要）/ Kick: チャンネル名 |
 | 映像 | 解像度、fps、エンコーダ、ビットレート |
 | 詳細 | ffmpeg のパス、ffmpeg のログ（キーは伏せ字） |
 
 ショートカット: ⇧⌘L 配信開始/停止、⇧⌘T テストコメント、⌘, 設定、⌥Space BGM 再生/一時停止（BGM タブ表示中）
 
 ## 注意
-- YouTube のチャット取得は API の割り当て（1日 10,000 ユニット）を使います。取得間隔を長くすると長時間の配信でも足ります
+- YouTube のチャット取得は API の割り当て（1日 10,000 ユニット、太平洋時間 0 時にリセット）を使います。streamList なら約5.5時間、ポーリング（5秒間隔）なら約2.8時間分です。最小間隔を長くすると長時間の配信でも足ります
 - Kick のチャットは非公式の Pusher WebSocket を使っています。Kick がキーを変えると切れることがあるため、その場合は 設定 → チャット → Pusher 接続設定 でキーを更新してください

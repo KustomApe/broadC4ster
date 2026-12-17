@@ -288,6 +288,15 @@ fn video_writer(mut stdin: std::process::ChildStdin, t0: Instant, video: VideoCo
 fn audio_writer(fifo: PathBuf, t0: Instant, mixer: Arc<AudioMixer>, running: Arc<AtomicBool>) {
     // Blocks until ffmpeg opens the pipe for reading.
     let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo) else { return };
+    // Take over from the idle pump; hand back when this writer ends.
+    struct Driving(Arc<AudioMixer>);
+    impl Drop for Driving {
+        fn drop(&mut self) {
+            self.0.stream_active.store(false, Ordering::SeqCst);
+        }
+    }
+    mixer.stream_active.store(true, Ordering::SeqCst);
+    let _driving = Driving(mixer.clone());
     let mut sent: i64 = 0;
     let rate = SAMPLE_RATE as f64;
     while running.load(Ordering::SeqCst) {

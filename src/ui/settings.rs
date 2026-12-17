@@ -93,9 +93,21 @@ fn chat(app: &mut App, ui: &mut egui::Ui) {
     section(ui, RichText::new("YouTube"), |ui| {
         field(ui, "Data API キー", &mut app.secrets.youtube_api_key, true);
         field(ui, "配信の URL または 動画ID", &mut c.youtube_video, false);
-        stepped(ui, "取得間隔(最小)", &mut c.youtube_min_poll_seconds, 2.0..=30.0, 1.0, |v| format!("{}秒", v as i64));
+        ui.horizontal(|ui| {
+            ui.label("取得方法");
+            egui::ComboBox::from_id_salt("yt_mode").selected_text(c.youtube_mode.label()).show_ui(ui, |ui| {
+                for m in crate::config::YouTubeChatMode::ALL {
+                    ui.selectable_value(&mut c.youtube_mode, m, m.label());
+                }
+            });
+        });
+        stepped(ui, "最小間隔", &mut c.youtube_min_poll_seconds, 2.0..=30.0, 1.0, |v| format!("{}秒", v as i64));
+        ui.horizontal(|ui| {
+            ui.label("本日の使用量");
+            ui.label(RichText::new(format!("{} / 10,000 ユニット", app.chat.youtube_units_today)).monospace());
+        });
         ui.label(
-            RichText::new("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください。1日の無料枠(10,000ユニット)は約5秒間隔で3時間弱の配信に相当します。")
+            RichText::new("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください（無料）。streamList はコメントがほぼリアルタイムで届き、1日の無料枠で約5.5時間、ポーリング（5秒間隔）は約2.8時間使えます。使用量は太平洋時間 0 時（日本時間 17 時）にリセットされます。")
                 .small()
                 .weak(),
         );

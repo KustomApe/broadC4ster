@@ -1,22 +1,34 @@
 pub mod audio;
 pub mod camera;
+pub mod effects;
 pub mod mic;
+pub mod output;
+pub mod bgm;
 pub mod screen;
+pub mod segment;
 
 use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;
 
-/// Holds the most recent frame of a video source (RGBA, premultiplied, opaque).
+/// Holds the most recent frame of a video source (RGBA, premultiplied). Frames are opaque
+/// unless marked as cut out, in which case the background is transparent.
 #[derive(Default)]
 pub struct LatestFrame {
-    frame: Mutex<Option<Arc<Pixmap>>>,
+    frame: Mutex<Option<(Arc<Pixmap>, bool)>>,
 }
 
 impl LatestFrame {
     pub fn set(&self, f: Option<Arc<Pixmap>>) {
-        *self.frame.lock().unwrap() = f;
+        *self.frame.lock().unwrap() = f.map(|f| (f, false));
+    }
+    pub fn set_cut_out(&self, f: Arc<Pixmap>, cut_out: bool) {
+        *self.frame.lock().unwrap() = Some((f, cut_out));
     }
     pub fn get(&self) -> Option<Arc<Pixmap>> {
+        self.frame.lock().unwrap().as_ref().map(|(f, _)| f.clone())
+    }
+    /// The frame and whether its background was removed.
+    pub fn get_with_cut_out(&self) -> Option<(Arc<Pixmap>, bool)> {
         self.frame.lock().unwrap().clone()
     }
 }

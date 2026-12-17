@@ -24,6 +24,7 @@ pub struct App {
     settings_tab: settings::Tab,
     control_tab: controls::Tab,
     chat_view: chat_panel::ChatView,
+    bgm_view: controls::BgmView,
     confirm_quit: bool,
     allow_close: bool,
 }
@@ -77,6 +78,7 @@ impl App {
             settings_tab: settings::Tab::Destinations,
             control_tab: controls::Tab::Scene,
             chat_view: chat_panel::ChatView::default(),
+            bgm_view: controls::BgmView::default(),
             confirm_quit: false,
             allow_close: false,
         }
@@ -116,6 +118,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.show_settings = !self.show_settings;
+        }
+        if self.control_tab == controls::Tab::Bgm && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Space)) {
+            self.engine.bgm.toggle();
         }
     }
 
