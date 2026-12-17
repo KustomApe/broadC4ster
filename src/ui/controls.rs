@@ -1,7 +1,8 @@
-//! Bottom control tabs: scene, camera bubble, comment overlay, audio.
+//! Bottom control tabs: scene, camera bubble, comment overlay, audio, voice effects, BGM.
 
 use super::App;
-use crate::config::{BackgroundSource, CameraShape, Rgba};
+use crate::capture::bgm;
+use crate::config::{BackgroundSource, BgmRepeat, CameraShape, Rgba, SegmentationQuality, VoicePreset};
 use eframe::egui::{self, Color32, RichText};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -10,12 +11,29 @@ pub enum Tab {
     Camera,
     Comments,
     Audio,
+    Effects,
+    Bgm,
+}
+
+/// UI state of the BGM tab.
+#[derive(Default)]
+pub struct BgmView {
+    selection: Option<String>,
+    /// Seek position while the slider is dragged.
+    scrub: Option<f64>,
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        for (t, label) in [(Tab::Scene, "シーン"), (Tab::Camera, "カメラ（円抜き）"), (Tab::Comments, "コメント表示"), (Tab::Audio, "音声")] {
+        for (t, label) in [
+            (Tab::Scene, "シーン"),
+            (Tab::Camera, "カメラ（円抜き）"),
+            (Tab::Comments, "コメント表示"),
+            (Tab::Audio, "音声"),
+            (Tab::Effects, "音声エフェクト"),
+            (Tab::Bgm, "BGM"),
+        ] {
             ui.selectable_value(&mut app.control_tab, t, label);
         }
     });
@@ -25,6 +43,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Tab::Camera => camera(app, ui),
         Tab::Comments => comments(app, ui),
         Tab::Audio => audio(app, ui),
+        Tab::Effects => effects(app, ui),
+        Tab::Bgm => bgm_tab(app, ui),
     });
 }
 
@@ -58,6 +78,26 @@ pub fn color_button(ui: &mut egui::Ui, c: &mut Rgba) {
     }
 }
 
+/// The chosen image file, with buttons to pick another or clear it.
+fn image_field(ui: &mut egui::Ui, title: &str, path: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([96.0, 18.0], egui::Label::new(title));
+        let name = std::path::Path::new(path.as_str())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未選択".into());
+        ui.label(if path.is_empty() { RichText::new(name).weak() } else { RichText::new(name) }).on_hover_text(path.as_str());
+        if ui.button("選択…").clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("画像", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                *path = p.to_string_lossy().into_owned();
+            }
+        }
+        if !path.is_empty() && ui.button("クリア").clicked() {
+            path.clear();
+        }
+    });
+}
+
 fn scene(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -80,18 +120,7 @@ fn scene(app: &mut App, ui: &mut egui::Ui) {
                     ui.checkbox(&mut v.show_cursor, "マウスカーソルを表示");
                 }
                 BackgroundSource::Image => {
-                    ui.horizontal(|ui| {
-                        let name = std::path::Path::new(&v.background_image_path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "（未選択）".into());
-                        ui.label(name);
-                        if ui.button("画像を選択…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter("画像", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                                v.background_image_path = p.to_string_lossy().into_owned();
-                            }
-                        }
-                    });
+                    image_field(ui, "画像", &mut v.background_image_path);
                     ui.checkbox(&mut v.background_image_fill, "画面いっぱいに表示（はみ出た部分は切り取り）");
                 }
                 _ => {}
@@ -148,6 +177,24 @@ fn camera(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(format!("{}px", cam.border_width as i64)).monospace().weak());
                 color_button(ui, &mut cam.border_color);
             });
+
+            ui.separator();
+            ui.checkbox(&mut cam.remove_background, "人物の背景を透過（背景除去）");
+            if cam.remove_background {
+                ui.horizontal(|ui| {
+                    ui.add_sized([96.0, 18.0], egui::Label::new("精度"));
+                    for q in SegmentationQuality::ALL {
+                        ui.selectable_value(&mut cam.segmentation_quality, q, q.label());
+                    }
+                });
+                stepped(ui, "境界のぼかし", &mut cam.edge_softness, 0.0..=10.0, 0.5, |v| format!("{v:.1}px"));
+                image_field(ui, "背景に挿入", &mut cam.background_image_path);
+                ui.label(
+                    RichText::new("画像を選ばなければ背景は透明になります。形を「枠なし」にすると人物だけを画面に重ねられます。「高精度」は処理が重く、カクつく場合は「標準」に戻してください。")
+                        .small()
+                        .weak(),
+                );
+            }
         });
         ui.add_space(24.0);
         ui.vertical(|ui| {
@@ -241,7 +288,10 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             slider(ui, "マイク音量", &mut a.mic_gain, 0.0..=3.0, percent);
-            meter(ui, if a.mic_enabled { mic_level * a.mic_gain as f32 } else { 0.0 });
+            meter(ui, if a.mic_enabled { mic_level } else { 0.0 });
+            if a.effects.enabled {
+                ui.label(RichText::new("音声エフェクト: オン（メーターはエフェクト後の音量）").small().weak());
+            }
         });
         ui.add_space(24.0);
         ui.vertical(|ui| {
@@ -249,6 +299,284 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
             slider(ui, "PC音量", &mut a.system_gain, 0.0..=3.0, percent);
             meter(ui, if a.system_audio_enabled { sys_level * a.system_gain as f32 } else { 0.0 });
             ui.label(RichText::new("システム音声は画面収録の権限を使って取得します（このアプリ自身の音は含みません）").small().weak());
+        });
+    });
+}
+
+fn effects(app: &mut App, ui: &mut egui::Ui) {
+    let level = if app.config.audio.mic_enabled { app.engine.mic_level } else { 0.0 };
+    let mut monitoring = app.engine.is_monitoring();
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut app.config.audio.effects.enabled, RichText::new("マイクにエフェクトをかける").strong());
+        if ui.checkbox(&mut monitoring, "モニター（ヘッドホンで確認）").changed() {
+            app.engine.set_monitoring(monitoring);
+        }
+        ui.add_space(8.0);
+        ui.allocate_ui(egui::vec2(220.0, 12.0), |ui| meter(ui, level));
+    });
+    let e = &mut app.config.audio.effects;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("プリセット").weak());
+        for p in VoicePreset::ALL {
+            if ui.button(p.label()).clicked() {
+                p.apply(e);
+            }
+        }
+    });
+    if monitoring {
+        ui.label(RichText::new("スピーカーで聴くとハウリングします。ヘッドホンを使ってください。").small().color(Color32::from_rgb(240, 160, 40)));
+    }
+    ui.add_space(4.0);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new("音質補正").strong());
+            ui.checkbox(&mut e.high_pass_enabled, "ローカット（低い雑音を除去）");
+            if e.high_pass_enabled {
+                stepped(ui, "周波数", &mut e.high_pass_hz, 40.0..=300.0, 5.0, |v| format!("{}Hz", v as i64));
+            }
+            ui.checkbox(&mut e.noise_gate_enabled, "ノイズゲート（無音時の雑音を消す）");
+            if e.noise_gate_enabled {
+                stepped(ui, "しきい値", &mut e.noise_gate_threshold_db, -80.0..=-10.0, 1.0, |v| format!("{}dB", v as i64));
+            }
+            ui.checkbox(&mut e.compressor_enabled, "コンプレッサー（音量をそろえる）");
+            if e.compressor_enabled {
+                stepped(ui, "しきい値", &mut e.compressor_threshold_db, -50.0..=0.0, 1.0, |v| format!("{}dB", v as i64));
+                stepped(ui, "比率", &mut e.compressor_ratio, 1.0..=12.0, 0.5, |v| format!("{v:.1}:1"));
+                stepped(ui, "持ち上げ", &mut e.compressor_makeup_db, 0.0..=20.0, 0.5, |v| format!("+{v:.1}dB"));
+            }
+            ui.checkbox(&mut e.limiter_enabled, "リミッター（音割れ防止）");
+        });
+        ui.add_space(24.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new("ボイスチェンジャー・空間").strong());
+            ui.checkbox(&mut e.pitch_enabled, "ピッチ（声の高さ）");
+            if e.pitch_enabled {
+                stepped(ui, "半音", &mut e.pitch_semitones, -12.0..=12.0, 1.0, |v| format!("{:+}", v as i64));
+            }
+            ui.checkbox(&mut e.robot_enabled, "ロボット");
+            if e.robot_enabled {
+                stepped(ui, "変調", &mut e.robot_hz, 20.0..=200.0, 1.0, |v| format!("{}Hz", v as i64));
+            }
+            ui.checkbox(&mut e.radio_enabled, "無線・電話");
+            ui.checkbox(&mut e.echo_enabled, "エコー");
+            if e.echo_enabled {
+                stepped(ui, "遅れ", &mut e.echo_delay_ms, 50.0..=1000.0, 10.0, |v| format!("{}ms", v as i64));
+                slider(ui, "繰り返し", &mut e.echo_feedback, 0.0..=0.9, percent);
+                slider(ui, "量", &mut e.echo_mix, 0.0..=1.0, percent);
+            }
+            ui.checkbox(&mut e.reverb_enabled, "リバーブ（残響）");
+            if e.reverb_enabled {
+                slider(ui, "部屋の広さ", &mut e.reverb_room_size, 0.0..=1.0, percent);
+                slider(ui, "量", &mut e.reverb_mix, 0.0..=1.0, percent);
+            }
+        });
+    });
+    ui.label(
+        RichText::new("エフェクトはマイク音量の前にかかり、配信・録画とモニターの両方に反映されます。ピッチ・エコー・リバーブは声が少し遅れて聞こえることがあります。")
+            .small()
+            .weak(),
+    );
+}
+
+fn time(s: f64) -> String {
+    let t = s.max(0.0) as i64;
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
+/// Adds audio files (or the audio files inside folders, sorted by name) to the playlist.
+pub fn add_bgm_files(tracks: &mut Vec<String>, paths: &[std::path::PathBuf]) {
+    for p in paths {
+        if p.is_dir() {
+            let mut items: Vec<_> = std::fs::read_dir(p)
+                .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                .unwrap_or_default();
+            items.sort_by_key(|a| a.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            for f in items.into_iter().filter(|f| bgm::is_audio(f)) {
+                let s = f.to_string_lossy().into_owned();
+                if !tracks.contains(&s) {
+                    tracks.push(s);
+                }
+            }
+        } else if bgm::is_audio(p) {
+            let s = p.to_string_lossy().into_owned();
+            if !tracks.contains(&s) {
+                tracks.push(s);
+            }
+        }
+    }
+}
+
+fn bgm_tab(app: &mut App, ui: &mut egui::Ui) {
+    let st = app.engine.bgm.status();
+    let bgm_level = app.engine.bgm_level;
+    // Files dropped on the window while this tab is open go to the playlist.
+    let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+    if !dropped.is_empty() {
+        add_bgm_files(&mut app.config.bgm.tracks, &dropped);
+    }
+    let player = &app.engine.bgm;
+    let view = &mut app.bgm_view;
+    let b = &mut app.config.bgm;
+
+    ui.horizontal_top(|ui| {
+        // Playlist
+        ui.vertical(|ui| {
+            ui.set_width(300.0);
+            let mut play: Option<String> = None;
+            let mut remove: Option<String> = None;
+            let mut move_by: Option<(usize, isize)> = None;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_height(130.0);
+                ui.set_width(286.0);
+                if b.tracks.is_empty() {
+                    ui.label(RichText::new("「追加…」か、音声ファイルをウィンドウへドラッグ").small().weak());
+                }
+                egui::ScrollArea::vertical().id_salt("bgm_list").max_height(150.0).show(ui, |ui| {
+                    for (i, path) in b.tracks.iter().enumerate() {
+                        let current = st.current_path.as_deref() == Some(path.as_str());
+                        let icon = if current { if st.is_playing { "🔊" } else { "⏸" } } else { "♪" };
+                        let selected = view.selection.as_deref() == Some(path.as_str());
+                        let text = RichText::new(format!("{icon} {}", bgm::title(path)));
+                        let r = ui.add(egui::Button::selectable(selected, if current { text.strong() } else { text })).on_hover_text(path);
+                        if r.clicked() {
+                            view.selection = Some(path.clone());
+                        }
+                        if r.double_clicked() {
+                            play = Some(path.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("再生").clicked() {
+                                play = Some(path.clone());
+                                ui.close();
+                            }
+                            if ui.button("上へ").clicked() {
+                                move_by = Some((i, -1));
+                                ui.close();
+                            }
+                            if ui.button("下へ").clicked() {
+                                move_by = Some((i, 1));
+                                ui.close();
+                            }
+                            if ui.button("リストから削除").clicked() {
+                                remove = Some(path.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button("追加…").clicked() {
+                    if let Some(files) = rfd::FileDialog::new().add_filter("音声", &bgm::AUDIO_EXTENSIONS).pick_files() {
+                        add_bgm_files(&mut b.tracks, &files);
+                    }
+                }
+                if ui.button("フォルダ…").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        add_bgm_files(&mut b.tracks, &[dir]);
+                    }
+                }
+                let sel = view.selection.clone().and_then(|s| b.tracks.iter().position(|t| *t == s));
+                if ui.add_enabled(sel.is_some(), egui::Button::new("▲")).clicked() {
+                    move_by = sel.map(|i| (i, -1));
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("▼")).clicked() {
+                    move_by = sel.map(|i| (i, 1));
+                }
+                if ui.add_enabled(sel.is_some(), egui::Button::new("削除")).clicked() {
+                    remove = view.selection.clone();
+                }
+                ui.label(RichText::new(format!("{}曲", b.tracks.len())).small().weak());
+            });
+            if let Some((i, d)) = move_by {
+                let j = i as isize + d;
+                if j >= 0 && (j as usize) < b.tracks.len() {
+                    b.tracks.swap(i, j as usize);
+                }
+            }
+            if let Some(r) = remove {
+                b.tracks.retain(|t| *t != r);
+                if view.selection.as_deref() == Some(r.as_str()) {
+                    view.selection = None;
+                }
+            }
+            if let Some(p) = play {
+                player.play(&p);
+            }
+        });
+        ui.add_space(16.0);
+
+        // Transport
+        ui.vertical(|ui| {
+            ui.set_width(260.0);
+            let title = st.current_path.as_deref().map(bgm::title).unwrap_or_else(|| "停止中".into());
+            ui.label(RichText::new(title).strong());
+            let mut pos = view.scrub.unwrap_or(st.position);
+            ui.spacing_mut().slider_width = 250.0;
+            let r = ui.add_enabled(
+                st.current_path.is_some(),
+                egui::Slider::new(&mut pos, 0.0..=st.duration.max(1.0)).show_value(false),
+            );
+            if r.dragged() || r.changed() {
+                view.scrub = Some(pos);
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                if let Some(s) = view.scrub.take() {
+                    player.seek(s);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(time(view.scrub.unwrap_or(st.position))).small().monospace().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(time(st.duration)).small().monospace().weak());
+                });
+            });
+            ui.add_enabled_ui(!b.tracks.is_empty(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("⏮").size(18.0)).clicked() {
+                        player.previous();
+                    }
+                    if ui.button(RichText::new(if st.is_playing { "⏸" } else { "▶" }).size(18.0)).on_hover_text("⌥Space").clicked() {
+                        player.toggle();
+                    }
+                    if ui.button(RichText::new("⏭").size(18.0)).clicked() {
+                        player.next();
+                    }
+                    if ui.button(RichText::new("⏹").size(18.0)).clicked() {
+                        player.stop();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                for m in BgmRepeat::ALL {
+                    ui.selectable_value(&mut b.repeat_mode, m, m.label());
+                }
+            });
+            ui.checkbox(&mut b.shuffle, "シャッフル");
+            if let Some(err) = &st.last_error {
+                ui.label(RichText::new(err).small().color(Color32::from_rgb(240, 90, 90)));
+            }
+        });
+        ui.add_space(16.0);
+
+        // Levels
+        ui.vertical(|ui| {
+            ui.set_max_width(380.0);
+            slider(ui, "配信の音量", &mut b.volume, 0.0..=1.5, percent);
+            meter(ui, bgm_level * b.volume as f32);
+            slider(ui, "自分に聞こえる音量", &mut b.monitor_volume, 0.0..=1.0, percent);
+            ui.checkbox(&mut b.ducking, "話している間は音量を下げる（ダッキング）");
+            if b.ducking {
+                slider(ui, "下げた時の音量", &mut b.duck_level, 0.0..=1.0, percent);
+            }
+            ui.checkbox(&mut b.follow_live, "配信の開始・停止に合わせて再生・停止");
+            ui.label(
+                RichText::new("配信に乗せる音量と、自分のスピーカー/ヘッドホンで聞く音量は別々に調整できます。著作権に注意し、配信で使用が許可された音源を使ってください。")
+                    .small()
+                    .weak(),
+            );
         });
     });
 }

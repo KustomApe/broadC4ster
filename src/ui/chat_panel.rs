@@ -55,6 +55,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.selectable_value(&mut app.chat_view.filter, Some(p), p.display_name());
         }
     });
+    if let Some(info) = &app.chat.youtube_info {
+        ui.label(RichText::new(format!("YouTube: {info}")).small().color(Color32::from_rgb(240, 160, 40)));
+    }
+    if *app.chat.state(Platform::Youtube) == ConnState::Connected {
+        let units = app.chat.youtube_units_today;
+        let color = if units > 8_000 { Color32::from_rgb(240, 90, 90) } else { Color32::GRAY };
+        ui.label(RichText::new(format!("YouTube API 本日の使用量: {units} / 10,000")).small().color(color));
+    }
     for p in Platform::ALL {
         if let ConnState::Error(msg) = app.chat.state(p) {
             ui.label(RichText::new(format!("{}: {msg}", p.display_name())).small().color(Color32::from_rgb(240, 90, 90)));

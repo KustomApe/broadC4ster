@@ -3,7 +3,7 @@
 
 mod kick;
 mod twitch;
-mod youtube;
+pub mod youtube;
 
 use crate::config::{ChatConfig, Platform, Rgba};
 use std::collections::VecDeque;
@@ -66,6 +66,8 @@ impl ConnState {
 pub enum ChatEvent {
     Message(ChatMessage),
     State(Platform, ConnState),
+    /// A notice from a client, such as YouTube falling back to polling.
+    Info(Platform, String),
 }
 
 /// Handed to each client task: sends events and wakes the UI.
@@ -85,6 +87,10 @@ impl Reporter {
         let _ = self.tx.send(ChatEvent::State(self.platform, s));
         (self.wake)();
     }
+    pub fn info(&self, s: String) {
+        let _ = self.tx.send(ChatEvent::Info(self.platform, s));
+        (self.wake)();
+    }
 }
 
 pub struct ChatHub {
@@ -98,6 +104,11 @@ pub struct ChatHub {
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// Bumped whenever messages change (the stream overlay follows it).
     pub revision: u64,
+    /// Last fetch-mode notice from the YouTube client.
+    pub youtube_info: Option<String>,
+    /// YouTube Data API units used today (Pacific Time day), refreshed every few seconds.
+    pub youtube_units_today: i64,
+    units_checked: Option<Instant>,
 }
 
 const MAX_MESSAGES: usize = 500;
@@ -125,6 +136,9 @@ impl ChatHub {
             rx,
             wake: std::sync::Arc::new(wake),
             revision: 0,
+            youtube_info: None,
+            youtube_units_today: youtube::quota::units_today(),
+            units_checked: None,
         }
     }
 
@@ -145,7 +159,8 @@ impl ChatHub {
         if !config.youtube_video.trim().is_empty() {
             let r = self.reporter(Platform::Youtube);
             let (key, video, min) = (youtube_api_key.to_string(), config.youtube_video.clone(), config.youtube_min_poll_seconds);
-            self.tasks.push(self.runtime.spawn(youtube::run(key, video, min, r)));
+            self.youtube_info = None;
+            self.tasks.push(self.runtime.spawn(youtube::run(key, video, min, config.youtube_mode, r)));
         }
         if !config.twitch_channel.trim().is_empty() {
             let r = self.reporter(Platform::Twitch);
@@ -174,6 +189,7 @@ impl ChatHub {
             }
         }
         self.states = [ConnState::Disconnected, ConnState::Disconnected, ConnState::Disconnected];
+        self.youtube_units_today = youtube::quota::units_today();
     }
 
     /// Applies queued events; call once per UI frame.
@@ -186,7 +202,13 @@ impl ChatHub {
                         self.states[index(p)] = s;
                     }
                 }
+                ChatEvent::Info(Platform::Youtube, s) => self.youtube_info = Some(s),
+                ChatEvent::Info(..) => {}
             }
+        }
+        if !self.tasks.is_empty() && self.units_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            self.units_checked = Some(Instant::now());
+            self.youtube_units_today = youtube::quota::units_today();
         }
         if let Some((_, until)) = &self.spotlight {
             if Instant::now() >= *until {

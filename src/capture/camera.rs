@@ -1,6 +1,8 @@
 //! Camera input through ffmpeg's avfoundation device, read as raw RGBA frames.
 
 use super::LatestFrame;
+use super::segment::{Segmenter, apply_mask};
+use crate::config::SegmentationQuality;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,8 +50,12 @@ pub fn parse_device_list(log: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Background removal settings: quality and edge softness, or None when off.
+pub type SegmentationSetting = Arc<Mutex<Option<(SegmentationQuality, f64)>>>;
+
 pub struct CameraSource {
     pub latest: Arc<LatestFrame>,
+    pub segmentation: SegmentationSetting,
     child: Arc<Mutex<Option<Child>>>,
     generation: Arc<AtomicU64>,
     active: Option<String>,
@@ -60,6 +66,7 @@ impl CameraSource {
     pub fn new(errors: mpsc::Sender<String>) -> Self {
         CameraSource {
             latest: Arc::new(LatestFrame::default()),
+            segmentation: Arc::new(Mutex::new(None)),
             child: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
             active: None,
@@ -81,6 +88,7 @@ impl CameraSource {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (latest, child_slot, gen_ref, errors, wanted) =
             (self.latest.clone(), self.child.clone(), self.generation.clone(), self.errors.clone(), device.to_string());
+        let seg = self.segmentation.clone();
         std::thread::Builder::new()
             .name("camera".into())
             .spawn(move || {
@@ -99,7 +107,7 @@ impl CameraSource {
                     if gen_ref.load(Ordering::SeqCst) != generation {
                         return;
                     }
-                    match run_capture(&ffmpeg, index, rate, &latest, &child_slot, &gen_ref, generation) {
+                    match run_capture(&ffmpeg, index, rate, &latest, &seg, &child_slot, &gen_ref, generation) {
                         Ok(()) => return,
                         Err(e) if e.contains("framerate") || e.contains("frame rate") => last_err = e,
                         Err(e) => {
@@ -138,6 +146,7 @@ fn run_capture(
     index: usize,
     rate: &str,
     latest: &LatestFrame,
+    seg: &SegmentationSetting,
     child_slot: &Mutex<Option<Child>>,
     gen_ref: &AtomicU64,
     generation: u64,
@@ -208,6 +217,7 @@ fn run_capture(
     let started = Instant::now();
     let mut frames = 0u64;
     let mut buf = vec![0u8; w * h * 4];
+    let mut segmenter: Option<Segmenter> = None;
     loop {
         if stdout.read_exact(&mut buf).is_err() {
             break;
@@ -221,7 +231,22 @@ fn run_capture(
             for px in pm.data_mut().chunks_exact_mut(4) {
                 px[3] = 255;
             }
-            latest.set(Some(std::sync::Arc::new(pm)));
+            // Background removal runs here so each mask stays paired with its own frame.
+            let setting = *seg.lock().unwrap();
+            let mut cut_out = false;
+            match setting {
+                Some((quality, softness)) => {
+                    if segmenter.as_ref().map(Segmenter::quality) != Some(quality) {
+                        segmenter = Some(Segmenter::new(quality));
+                    }
+                    if let Some(mask) = segmenter.as_mut().and_then(|s| s.mask(&pm)) {
+                        apply_mask(&mut pm, &mask, softness);
+                        cut_out = true;
+                    }
+                }
+                None => segmenter = None,
+            }
+            latest.set_cut_out(std::sync::Arc::new(pm), cut_out);
             frames += 1;
         }
     }

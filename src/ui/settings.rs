@@ -3,6 +3,7 @@
 use super::App;
 use super::controls::stepped;
 use crate::config::Platform;
+use crate::keycheck::{self, KeyCheck};
 use crate::streamer::find_ffmpeg;
 use eframe::egui::{self, Color32, RichText};
 
@@ -54,6 +55,33 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
     });
 }
 
+/// Stream key input with a show/hide toggle and an immediate format check.
+fn stream_key_field(ui: &mut egui::Ui, p: Platform, key: &mut String) {
+    let id = ui.scope_id().with(("stream_key_revealed", p.display_name()));
+    let mut revealed = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        ui.add_sized([150.0, 18.0], egui::Label::new("ストリームキー"));
+        let button = ui.small_button(if revealed { "隠す" } else { "表示" })
+            .on_hover_text(if revealed { "キーを隠す" } else { "キーを表示して確認する" });
+        if button.clicked() {
+            revealed = !revealed;
+        }
+        let mut edit = egui::TextEdit::singleline(key).password(!revealed).desired_width(f32::INFINITY);
+        if revealed {
+            edit = edit.font(egui::TextStyle::Monospace);
+        }
+        ui.add(edit);
+    });
+    ui.data_mut(|d| d.insert_temp(id, revealed));
+    let (text, color) = match keycheck::check(key, p) {
+        KeyCheck::Empty => return,
+        KeyCheck::Ok => ("✔ キーの形式は正しそうです".to_string(), Color32::from_rgb(80, 200, 120)),
+        KeyCheck::Warning(m) => (format!("⚠ {m}"), Color32::from_rgb(255, 165, 0)),
+        KeyCheck::Invalid(m) => (format!("✖ {m}"), Color32::from_rgb(255, 90, 90)),
+    };
+    ui.label(RichText::new(text).small().color(color));
+}
+
 fn destinations(app: &mut App, ui: &mut egui::Ui) {
     ui.add_enabled_ui(!app.engine.is_live, |ui| {
         if app.engine.is_live {
@@ -64,7 +92,7 @@ fn destinations(app: &mut App, ui: &mut egui::Ui) {
                 let d = app.config.destinations.get_mut(p);
                 ui.checkbox(&mut d.enabled, format!("{} に配信する", p.display_name()));
                 field(ui, "サーバーURL", &mut d.server_url, false);
-                field(ui, "ストリームキー", app.secrets.stream_key_mut(p), true);
+                stream_key_field(ui, p, app.secrets.stream_key_mut(p));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(p.key_help()).small().weak());
                     if ui.small_button("既定のURLに戻す").clicked() {
@@ -93,9 +121,21 @@ fn chat(app: &mut App, ui: &mut egui::Ui) {
     section(ui, RichText::new("YouTube"), |ui| {
         field(ui, "Data API キー", &mut app.secrets.youtube_api_key, true);
         field(ui, "配信の URL または 動画ID", &mut c.youtube_video, false);
-        stepped(ui, "取得間隔(最小)", &mut c.youtube_min_poll_seconds, 2.0..=30.0, 1.0, |v| format!("{}秒", v as i64));
+        ui.horizontal(|ui| {
+            ui.label("取得方法");
+            egui::ComboBox::from_id_salt("yt_mode").selected_text(c.youtube_mode.label()).show_ui(ui, |ui| {
+                for m in crate::config::YouTubeChatMode::ALL {
+                    ui.selectable_value(&mut c.youtube_mode, m, m.label());
+                }
+            });
+        });
+        stepped(ui, "最小間隔", &mut c.youtube_min_poll_seconds, 2.0..=30.0, 1.0, |v| format!("{}秒", v as i64));
+        ui.horizontal(|ui| {
+            ui.label("本日の使用量");
+            ui.label(RichText::new(format!("{} / 10,000 ユニット", app.chat.youtube_units_today)).monospace());
+        });
         ui.label(
-            RichText::new("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください。1日の無料枠(10,000ユニット)は約5秒間隔で3時間弱の配信に相当します。")
+            RichText::new("Google Cloud Console で YouTube Data API v3 を有効化して APIキーを作成してください（無料）。streamList はコメントがほぼリアルタイムで届き、1日の無料枠で約5.5時間、ポーリング（5秒間隔）は約2.8時間使えます。使用量は太平洋時間 0 時（日本時間 17 時）にリセットされます。")
                 .small()
                 .weak(),
         );

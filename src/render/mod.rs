@@ -3,7 +3,7 @@ pub mod overlay;
 
 use crate::capture::LatestFrame;
 use crate::config::{CameraOverlayConfig, VideoConfig};
-use compositor::Compositor;
+use compositor::{CameraFrame, Compositor};
 use overlay::OverlayImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,9 +39,10 @@ impl VideoPipeline {
                     let interval = Duration::from_secs_f64(1.0 / video.fps.max(1) as f64);
                     if let Some(mut pm) = Pixmap::new(video.width.max(2), video.height.max(2)) {
                         let s = screen.get();
-                        let c = camera.get();
+                        let c = camera.get_with_cut_out();
                         let o = overlay.lock().unwrap().clone();
-                        comp.compose(&mut pm, &video, &cam, s.as_deref(), c.as_deref(), o.as_deref());
+                        let frame = c.as_ref().map(|(p, cut_out)| CameraFrame { pixmap: p, cut_out: *cut_out });
+                        comp.compose(&mut pm, &video, &cam, s.as_deref(), frame, o.as_deref());
                         out.set(Some(Arc::new(pm)));
                         counter.fetch_add(1, Ordering::Relaxed);
                         wake();

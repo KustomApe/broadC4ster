@@ -214,15 +214,39 @@ pub enum CameraShape {
     Circle,
     RoundedRect,
     Square,
+    /// No frame: the whole camera picture, so a person cut out by background removal stands free.
+    Free,
 }
 
 impl CameraShape {
-    pub const ALL: [CameraShape; 3] = [CameraShape::Circle, CameraShape::RoundedRect, CameraShape::Square];
+    pub const ALL: [CameraShape; 4] = [CameraShape::Circle, CameraShape::RoundedRect, CameraShape::Square, CameraShape::Free];
     pub fn label(self) -> &'static str {
         match self {
             CameraShape::Circle => "円",
             CameraShape::RoundedRect => "角丸",
             CameraShape::Square => "四角",
+            CameraShape::Free => "枠なし",
+        }
+    }
+}
+
+/// Vision person segmentation quality. Higher is sharper but slower.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentationQuality {
+    Fast,
+    #[default]
+    Balanced,
+    Accurate,
+}
+
+impl SegmentationQuality {
+    pub const ALL: [SegmentationQuality; 3] = [SegmentationQuality::Fast, SegmentationQuality::Balanced, SegmentationQuality::Accurate];
+    pub fn label(self) -> &'static str {
+        match self {
+            SegmentationQuality::Fast => "速度優先",
+            SegmentationQuality::Balanced => "標準",
+            SegmentationQuality::Accurate => "高精度",
         }
     }
 }
@@ -251,6 +275,13 @@ pub struct CameraOverlayConfig {
     /// Corner radius for the rounded shape, as a fraction of the side (0...0.5).
     pub corner_radius: f64,
     pub shadow: bool,
+    /// Cut the person out of the camera picture (Vision person segmentation).
+    pub remove_background: bool,
+    pub segmentation_quality: SegmentationQuality,
+    /// Blur of the cut-out edge in pixels at 1080p.
+    pub edge_softness: f64,
+    /// Image shown behind the cut-out person; empty leaves the background transparent.
+    pub background_image_path: String,
 }
 
 impl Default for CameraOverlayConfig {
@@ -270,6 +301,10 @@ impl Default for CameraOverlayConfig {
             border_color: Rgba::WHITE,
             corner_radius: 0.18,
             shadow: true,
+            remove_background: false,
+            segmentation_quality: SegmentationQuality::Balanced,
+            edge_softness: 2.0,
+            background_image_path: String::new(),
         }
     }
 }
@@ -361,6 +396,7 @@ pub struct AudioConfig {
     pub mic_gain: f64,
     pub system_audio_enabled: bool,
     pub system_gain: f64,
+    pub effects: VoiceEffectsConfig,
 }
 
 impl Default for AudioConfig {
@@ -371,6 +407,230 @@ impl Default for AudioConfig {
             mic_gain: 1.0,
             system_audio_enabled: false,
             system_gain: 0.8,
+            effects: VoiceEffectsConfig::default(),
+        }
+    }
+}
+
+/// Effects applied to the microphone before it is mixed.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceEffectsConfig {
+    pub enabled: bool,
+    // Clean-up
+    pub high_pass_enabled: bool,
+    pub high_pass_hz: f64,
+    pub noise_gate_enabled: bool,
+    pub noise_gate_threshold_db: f64,
+    pub compressor_enabled: bool,
+    pub compressor_threshold_db: f64,
+    pub compressor_ratio: f64,
+    pub compressor_makeup_db: f64,
+    pub limiter_enabled: bool,
+    // Voice changer / space
+    pub pitch_enabled: bool,
+    pub pitch_semitones: f64,
+    pub robot_enabled: bool,
+    pub robot_hz: f64,
+    pub radio_enabled: bool,
+    pub echo_enabled: bool,
+    pub echo_delay_ms: f64,
+    pub echo_feedback: f64,
+    pub echo_mix: f64,
+    pub reverb_enabled: bool,
+    pub reverb_room_size: f64,
+    pub reverb_mix: f64,
+}
+
+impl Default for VoiceEffectsConfig {
+    fn default() -> Self {
+        VoiceEffectsConfig {
+            enabled: false,
+            high_pass_enabled: true,
+            high_pass_hz: 90.0,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            compressor_enabled: false,
+            compressor_threshold_db: -20.0,
+            compressor_ratio: 3.0,
+            compressor_makeup_db: 4.0,
+            limiter_enabled: true,
+            pitch_enabled: false,
+            pitch_semitones: 0.0,
+            robot_enabled: false,
+            robot_hz: 50.0,
+            radio_enabled: false,
+            echo_enabled: false,
+            echo_delay_ms: 280.0,
+            echo_feedback: 0.35,
+            echo_mix: 0.35,
+            reverb_enabled: false,
+            reverb_room_size: 0.6,
+            reverb_mix: 0.3,
+        }
+    }
+}
+
+/// One-click starting points. They change only the voice-changer / space effects
+/// (except `Clean`, which sets up the clean-up stages) and turn the chain on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VoicePreset {
+    Clean,
+    Natural,
+    High,
+    Low,
+    Robot,
+    Radio,
+    Echo,
+    Hall,
+}
+
+impl VoicePreset {
+    pub const ALL: [VoicePreset; 8] = [
+        VoicePreset::Clean,
+        VoicePreset::Natural,
+        VoicePreset::High,
+        VoicePreset::Low,
+        VoicePreset::Robot,
+        VoicePreset::Radio,
+        VoicePreset::Echo,
+        VoicePreset::Hall,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VoicePreset::Clean => "配信向けクリーン",
+            VoicePreset::Natural => "地声",
+            VoicePreset::High => "高い声",
+            VoicePreset::Low => "低い声",
+            VoicePreset::Robot => "ロボット",
+            VoicePreset::Radio => "無線・電話",
+            VoicePreset::Echo => "エコー",
+            VoicePreset::Hall => "ホール",
+        }
+    }
+
+    pub fn apply(self, e: &mut VoiceEffectsConfig) {
+        e.enabled = true;
+        if self == VoicePreset::Clean {
+            e.high_pass_enabled = true;
+            e.high_pass_hz = 90.0;
+            e.noise_gate_enabled = true;
+            e.noise_gate_threshold_db = -45.0;
+            e.compressor_enabled = true;
+            e.compressor_threshold_db = -20.0;
+            e.compressor_ratio = 3.0;
+            e.compressor_makeup_db = 4.0;
+            e.limiter_enabled = true;
+            return;
+        }
+        e.pitch_enabled = false;
+        e.robot_enabled = false;
+        e.radio_enabled = false;
+        e.echo_enabled = false;
+        e.reverb_enabled = false;
+        match self {
+            VoicePreset::Clean | VoicePreset::Natural => {}
+            VoicePreset::High => {
+                e.pitch_enabled = true;
+                e.pitch_semitones = 5.0;
+            }
+            VoicePreset::Low => {
+                e.pitch_enabled = true;
+                e.pitch_semitones = -5.0;
+            }
+            VoicePreset::Robot => {
+                e.robot_enabled = true;
+                e.robot_hz = 50.0;
+            }
+            VoicePreset::Radio => e.radio_enabled = true,
+            VoicePreset::Echo => {
+                e.echo_enabled = true;
+                e.echo_delay_ms = 280.0;
+                e.echo_feedback = 0.35;
+                e.echo_mix = 0.35;
+            }
+            VoicePreset::Hall => {
+                e.reverb_enabled = true;
+                e.reverb_room_size = 0.8;
+                e.reverb_mix = 0.35;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BgmRepeat {
+    #[default]
+    All,
+    One,
+    Off,
+}
+
+impl BgmRepeat {
+    pub const ALL: [BgmRepeat; 3] = [BgmRepeat::All, BgmRepeat::One, BgmRepeat::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            BgmRepeat::All => "全曲リピート",
+            BgmRepeat::One => "1曲リピート",
+            BgmRepeat::Off => "リピートなし",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BgmConfig {
+    /// Audio file paths, in playlist order.
+    pub tracks: Vec<String>,
+    /// BGM level in the stream.
+    pub volume: f64,
+    /// BGM level on this Mac's speakers / headphones (not in the stream).
+    pub monitor_volume: f64,
+    pub repeat_mode: BgmRepeat,
+    pub shuffle: bool,
+    /// Lower the BGM in the stream while the mic picks up speech.
+    pub ducking: bool,
+    /// BGM level while ducked, relative to `volume`.
+    pub duck_level: f64,
+    /// Start playing when going live and stop when the stream ends.
+    pub follow_live: bool,
+}
+
+impl Default for BgmConfig {
+    fn default() -> Self {
+        BgmConfig {
+            tracks: Vec::new(),
+            volume: 0.35,
+            monitor_volume: 0.5,
+            repeat_mode: BgmRepeat::All,
+            shuffle: false,
+            ducking: true,
+            duck_level: 0.35,
+            follow_live: false,
+        }
+    }
+}
+
+/// How YouTube live chat is fetched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YouTubeChatMode {
+    /// streamList first; fall back to polling if the streaming endpoint can't be used.
+    #[default]
+    Auto,
+    Stream,
+    Poll,
+}
+
+impl YouTubeChatMode {
+    pub const ALL: [YouTubeChatMode; 3] = [YouTubeChatMode::Auto, YouTubeChatMode::Stream, YouTubeChatMode::Poll];
+    pub fn label(self) -> &'static str {
+        match self {
+            YouTubeChatMode::Auto => "自動（streamList 優先）",
+            YouTubeChatMode::Stream => "streamList のみ",
+            YouTubeChatMode::Poll => "ポーリング（list）",
         }
     }
 }
@@ -386,6 +646,7 @@ pub struct ChatConfig {
     pub kick_pusher_key: String,
     pub kick_pusher_cluster: String,
     pub auto_connect: bool,
+    pub youtube_mode: YouTubeChatMode,
 }
 
 impl Default for ChatConfig {
@@ -399,6 +660,7 @@ impl Default for ChatConfig {
             kick_pusher_key: "34bf7a0ff419a2a775b9".into(),
             kick_pusher_cluster: "us2".into(),
             auto_connect: false,
+            youtube_mode: YouTubeChatMode::Auto,
         }
     }
 }
@@ -430,6 +692,7 @@ pub struct StudioConfig {
     pub comments: CommentOverlayConfig,
     pub chat: ChatConfig,
     pub recording: RecordingConfig,
+    pub bgm: BgmConfig,
     pub ffmpeg_path: String,
 }
 

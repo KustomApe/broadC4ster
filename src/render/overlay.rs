@@ -383,7 +383,7 @@ mod tests {
             px.copy_from_slice(&[x, y, 160, 255]);
         }
         let mut out = Pixmap::new(1920, 1080).unwrap();
-        super::super::compositor::Compositor::default().compose(&mut out, &video, &cam_cfg, None, Some(&cam), Some(&img));
+        super::super::compositor::Compositor::default().compose(&mut out, &video, &cam_cfg, None, Some(super::super::compositor::CameraFrame { pixmap: &cam, cut_out: false }), Some(&img));
         if let Ok(path) = std::env::var("BROADC4STER_PNG") {
             out.save_png(path).unwrap();
         }

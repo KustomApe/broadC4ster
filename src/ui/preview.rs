@@ -64,7 +64,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
     let cam = app.config.camera.clone();
     let show_handle = cam.enabled && v.background != BackgroundSource::Camera;
-    let [rx, ry, rw, rh] = bubble_rect(&cam, v);
+    let [rx, ry, rw, rh] = bubble_rect(&cam, v, app.engine.camera_aspect);
     let handle = Rect::from_min_size(
         Pos2::new(canvas.min.x + rx * fit_w, canvas.min.y + ry * fit_h),
         Vec2::new(rw * fit_w, rh * fit_h),
