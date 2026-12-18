@@ -4,8 +4,6 @@
 #   scripts/bundle.sh                     # ad-hoc signed build/BroadC4ster.app
 #   IDENTITY="Developer ID Application: …" scripts/bundle.sh   # signed with hardened runtime
 #   scripts/bundle.sh --out dist          # another directory
-#
-# The Swift app's scripts/build-app.sh also writes build/BroadC4ster.app: the last one run wins.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

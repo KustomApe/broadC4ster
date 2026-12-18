@@ -11,18 +11,6 @@ class Broadc4ster < Formula
   depends_on macos: :sonoma
 
   def install
-    # The screencapturekit crates build a small Swift bridge with `swift build`.
-    # SwiftPM's own sandbox cannot start inside Homebrew's build sandbox, so turn it off.
-    wrapper = buildpath/"swift-wrapper"
-    wrapper.mkpath
-    (wrapper/"swift").write <<~SH
-      #!/bin/bash
-      if [ "$1" = "build" ]; then shift; exec /usr/bin/swift build --disable-sandbox "$@"; fi
-      exec /usr/bin/swift "$@"
-    SH
-    chmod 0755, wrapper/"swift"
-    ENV.prepend_path "PATH", wrapper
-
     system "cargo", "install", *std_cargo_args
   end
 

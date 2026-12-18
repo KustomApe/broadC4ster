@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = "0.38"
-screencapturekit = { version = "12", features = ["macos_14_0"] }
 cpal = "0.18"
 tiny-skia = "0.12"
 cosmic-text = "0.19"
@@ -38,6 +37,11 @@ objc2-core-video = "0.3"
 objc2-vision = "0.3"
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+objc2-screen-capture-kit = "0.3"
+objc2-core-media = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-audio-types = "0.3"
 
 [profile.release]
 opt-level = 3
