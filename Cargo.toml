@@ -1,6 +1,6 @@
 [package]
 name = "broadc4ster"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "macOS multistreaming studio for YouTube, Twitch and Kick"
 repository = "https://github.com/KustomApe/broadC4ster"

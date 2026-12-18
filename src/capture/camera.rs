@@ -127,6 +127,8 @@ impl CameraSource {
         self.active = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(mut c) = self.child.lock().unwrap().take() {
+            // Closing its stdin is what kills ffmpeg (see `tied_command`); then end the shell.
+            drop(c.stdin.take());
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -140,6 +142,25 @@ impl Drop for CameraSource {
     }
 }
 
+/// Runs `program` (with the arguments added to the returned command) so that it is killed as
+/// soon as this app goes away, however it goes. A small shell starts the program, then waits for
+/// its own stdin, a pipe from the app, to close: that happens when the app drops the `Child` or
+/// exits, crashes or is killed. Then it kills the program. Without this, a camera ffmpeg left
+/// behind can keep the camera open, because macOS may stop sending it frames once the app that
+/// opened the camera is gone, and ffmpeg then waits for a frame instead of exiting.
+fn tied_command(program: &str) -> Command {
+    // Background jobs get /dev/null as stdin, so the app's pipe is kept on fd 3 for the watcher.
+    const SCRIPT: &str = r#"exec 3<&0
+"$0" "$@" </dev/null 3<&- &
+pid=$!
+(cat >/dev/null; kill -KILL "$pid") <&3 >/dev/null 2>&1 &
+exec 3<&-
+wait "$pid""#;
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg(SCRIPT).arg(program).stdin(Stdio::piped());
+    c
+}
+
 /// Runs one ffmpeg capture until it ends. Ok means it produced frames and then stopped.
 fn run_capture(
     ffmpeg: &str,
@@ -151,7 +172,7 @@ fn run_capture(
     gen_ref: &AtomicU64,
     generation: u64,
 ) -> Result<(), String> {
-    let mut child = Command::new(ffmpeg)
+    let mut child = tied_command(ffmpeg)
         .args(["-hide_banner", "-nostats", "-loglevel", "info", "-f", "avfoundation", "-framerate", rate])
         .arg("-i")
         .arg(format!("{index}:none"))
@@ -161,7 +182,6 @@ fn run_capture(
         .args(["-fps_mode", "passthrough"])
         // Keep frames small enough for real-time compositing.
         .args(["-vf", "scale='min(1920,iw)':-2", "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -276,5 +296,36 @@ mod tests {
                    [AVFoundation indev @ 0x1] AVFoundation audio devices:\n\
                    [AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n";
         assert_eq!(parse_device_list(log), vec![(0, "FaceTime HD Camera".to_string())]);
+    }
+
+    fn running(pattern: &str) -> bool {
+        Command::new("pgrep").args(["-f", pattern]).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    #[test]
+    fn tied_program_passes_output_through_and_exits() {
+        let out = tied_command("/bin/echo").arg("tied-hello").stdout(Stdio::piped()).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "tied-hello\n");
+    }
+
+    #[test]
+    fn tied_program_dies_when_its_pipe_closes() {
+        // A program that never writes, like an ffmpeg waiting for camera frames that stopped.
+        let marker = format!("{}.{}", 300, std::process::id());
+        let child = tied_command("/bin/sleep").arg(&marker).stdout(Stdio::null()).spawn().unwrap();
+        let pattern = format!("^/bin/sleep {marker}$");
+        let started = Instant::now();
+        while !running(&pattern) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the program did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // What the OS does when the app exits or is killed: its end of the pipe closes.
+        drop(child);
+        let closed = Instant::now();
+        while running(&pattern) {
+            assert!(closed.elapsed() < Duration::from_secs(2), "the program outlived its pipe");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
