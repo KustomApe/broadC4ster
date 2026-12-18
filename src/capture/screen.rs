@@ -1,12 +1,32 @@
-//! Screen and system audio through ScreenCaptureKit.
+//! Screen and system audio through ScreenCaptureKit, called directly through the objc2 bindings.
 
 use super::audio::{AudioMixer, CHANNELS, SAMPLE_RATE};
 use super::{LatestFrame, pixmap_from_bgra};
-use screencapturekit::cm::SCFrameStatus;
-use screencapturekit::cv::CVPixelBufferLockFlags;
-use screencapturekit::prelude::*;
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
+use objc2_core_foundation::{CFArray, CFRetained};
+use objc2_core_media::{CMBlockBuffer, CMSampleBuffer, CMTime, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment};
+use objc2_core_video::{
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    kCVReturnSuccess,
+};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+};
+use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+/// How long to wait for ScreenCaptureKit to answer a request before giving up.
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
@@ -15,18 +35,19 @@ pub struct DisplayInfo {
 }
 
 pub fn displays() -> Vec<DisplayInfo> {
-    match SCShareableContent::get() {
-        Ok(content) => content
+    let Ok(content) = shareable_content() else { return Vec::new() };
+    autoreleasepool(|_| unsafe {
+        content
+            .0
             .displays()
             .iter()
             .enumerate()
             .map(|(i, d)| DisplayInfo {
-                id: d.display_id(),
+                id: d.displayID(),
                 name: format!("ディスプレイ {} ({}×{})", i + 1, d.width(), d.height()),
             })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+            .collect()
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,73 +61,197 @@ pub struct ScreenSettings {
     pub capture_audio: bool,
 }
 
+/// Hands an Objective-C object to another thread. ScreenCaptureKit's objects may be used from
+/// any thread; the bindings just do not mark them Send.
+struct Sendable<T>(T);
+unsafe impl<T> Send for Sendable<T> {}
+
+fn error_text(err: *mut NSError) -> String {
+    match unsafe { err.as_ref() } {
+        Some(e) => e.localizedDescription().to_string(),
+        None => "不明なエラー".into(),
+    }
+}
+
+/// SCShareableContent.getShareableContent, waited on.
+fn shareable_content() -> Result<Sendable<Retained<SCShareableContent>>, String> {
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+        let result = match unsafe { Retained::retain(content) } {
+            Some(c) => Ok(Sendable(c)),
+            None => Err(error_text(err)),
+        };
+        let _ = tx.send(result);
+    });
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
+    rx.recv_timeout(TIMEOUT).map_err(|_| "画面の一覧を取得できません".to_string())?
+}
+
+/// Calls a ScreenCaptureKit method that reports completion with an optional error, and waits.
+fn wait_for(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(move |err: *mut NSError| {
+        let _ = tx.send(if err.is_null() { Ok(()) } else { Err(error_text(err)) });
+    });
+    call(&block);
+    rx.recv_timeout(TIMEOUT).map_err(|_| "ScreenCaptureKit が応答しません".to_string())?
+}
+
 struct Handler {
     latest: Arc<LatestFrame>,
     mixer: Arc<AudioMixer>,
     video: Arc<AtomicBool>,
 }
 
-impl SCStreamOutputTrait for Handler {
-    fn did_output_sample_buffer(&self, sample: CMSampleBuffer, of_type: SCStreamOutputType) {
-        match of_type {
-            SCStreamOutputType::Screen => {
-                if !self.video.load(Ordering::Relaxed) {
-                    return;
-                }
-                if !matches!(sample.frame_status(), Some(SCFrameStatus::Complete)) {
-                    return;
-                }
-                let Some(pb) = sample.pixel_buffer() else { return };
-                let Ok(guard) = pb.lock(CVPixelBufferLockFlags::READ_ONLY) else { return };
-                let (w, h, stride) = (guard.width(), guard.height(), guard.bytes_per_row());
-                // SAFETY: the buffer stays locked while `guard` lives.
-                if let Some(slice) = unsafe { guard.as_slice() } {
-                    if let Some(pm) = pixmap_from_bgra(slice, w, h, stride) {
-                        self.latest.set(Some(Arc::new(pm)));
-                    }
+impl Handler {
+    fn screen(&self, sample: &CMSampleBuffer) {
+        if !self.video.load(Ordering::Relaxed) || frame_status(sample) != Some(SCFrameStatus::Complete) {
+            return;
+        }
+        let Some(pb) = (unsafe { sample.image_buffer() }) else { return };
+        unsafe {
+            if CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags::ReadOnly) != kCVReturnSuccess {
+                return;
+            }
+            let (w, h, stride) = (CVPixelBufferGetWidth(&pb), CVPixelBufferGetHeight(&pb), CVPixelBufferGetBytesPerRow(&pb));
+            let base = CVPixelBufferGetBaseAddress(&pb) as *const u8;
+            if !base.is_null() {
+                // The buffer stays locked until the unlock below.
+                let slice = std::slice::from_raw_parts(base, stride * h);
+                if let Some(pm) = pixmap_from_bgra(slice, w, h, stride) {
+                    self.latest.set(Some(Arc::new(pm)));
                 }
             }
-            SCStreamOutputType::Audio => {
-                if let Some(samples) = stereo_floats(&sample) {
-                    self.mixer.system.write(&samples);
-                }
-            }
-            _ => {}
+            CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags::ReadOnly);
+        }
+    }
+
+    fn audio(&self, sample: &CMSampleBuffer) {
+        if let Some(samples) = stereo_floats(sample) {
+            self.mixer.system.write(&samples);
         }
     }
 }
 
+/// The SCFrameStatus attached to a screen sample buffer.
+fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    let attachments = unsafe { sample.sample_attachments_array(false) }?;
+    // CFArray of CFDictionary is toll-free bridged to NSArray of NSDictionary.
+    let ptr: *const CFArray = &*attachments;
+    let array = unsafe { &*ptr.cast::<NSArray<NSDictionary<NSString, AnyObject>>>() };
+    let info = array.firstObject()?;
+    let status = info.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
+    let number = status.downcast::<NSNumber>().ok()?;
+    Some(SCFrameStatus(number.integerValue()))
+}
+
 /// ScreenCaptureKit delivers Float32 PCM, usually one buffer per channel.
 fn stereo_floats(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
-    let frames = usize::try_from(sample.num_samples()).ok().filter(|n| *n > 0)?;
-    let list = sample.audio_buffer_list().ok()?;
-    let as_f32 = |b: &[u8]| -> Vec<f32> {
-        b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
-    };
-    let mut out = vec![0.0f32; frames * 2];
-    if list.num_buffers() >= 2 {
-        let l = as_f32(list.get(0)?.data());
-        let r = as_f32(list.get(1)?.data());
-        for f in 0..frames {
-            out[f * 2] = l.get(f).copied().unwrap_or(0.0);
-            out[f * 2 + 1] = r.get(f).copied().unwrap_or(0.0);
+    let frames = usize::try_from(unsafe { sample.num_samples() }).ok().filter(|n| *n > 0)?;
+    unsafe {
+        let mut needed = 0usize;
+        sample.audio_buffer_list_with_retained_block_buffer(&mut needed, null_mut(), 0, None, None, 0, null_mut());
+        if needed < size_of::<AudioBufferList>() {
+            return None;
         }
-    } else {
-        let data = as_f32(list.get(0)?.data());
-        let ch = (data.len() / frames).max(1);
-        for f in 0..frames {
-            let l = data.get(f * ch).copied().unwrap_or(0.0);
-            out[f * 2] = l;
-            out[f * 2 + 1] = if ch > 1 { data.get(f * ch + 1).copied().unwrap_or(l) } else { l };
+        // u64 storage keeps the list aligned for its pointer fields.
+        let mut storage = vec![0u64; needed.div_ceil(8)];
+        let list = storage.as_mut_ptr().cast::<AudioBufferList>();
+        let mut block: *mut CMBlockBuffer = null_mut();
+        let status = sample.audio_buffer_list_with_retained_block_buffer(
+            null_mut(),
+            list,
+            needed,
+            None,
+            None,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &mut block,
+        );
+        // Owns the memory the buffers point into until the copy below is done.
+        let _block: CFRetained<CMBlockBuffer> = CFRetained::from_raw(NonNull::new(block)?);
+        if status != 0 {
+            return None;
+        }
+        let count = (*list).mNumberBuffers as usize;
+        let buffers: &[AudioBuffer] = std::slice::from_raw_parts((&raw const (*list).mBuffers).cast(), count);
+        let as_f32 = |b: &AudioBuffer| -> &[f32] {
+            if b.mData.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(b.mData.cast::<f32>(), b.mDataByteSize as usize / 4)
+            }
+        };
+
+        let mut out = vec![0.0f32; frames * 2];
+        if count >= 2 {
+            let (l, r) = (as_f32(&buffers[0]), as_f32(&buffers[1]));
+            for f in 0..frames {
+                out[f * 2] = l.get(f).copied().unwrap_or(0.0);
+                out[f * 2 + 1] = r.get(f).copied().unwrap_or(0.0);
+            }
+        } else {
+            let data = as_f32(buffers.first()?);
+            let ch = (data.len() / frames).max(1);
+            for f in 0..frames {
+                let l = data.get(f * ch).copied().unwrap_or(0.0);
+                out[f * 2] = l;
+                out[f * 2 + 1] = if ch > 1 { data.get(f * ch + 1).copied().unwrap_or(l) } else { l };
+            }
+        }
+        Some(out)
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and StreamOutput does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "BroadC4sterStreamOutput"]
+    #[ivars = Handler]
+    struct StreamOutput;
+
+    unsafe impl NSObjectProtocol for StreamOutput {}
+
+    unsafe impl SCStreamOutput for StreamOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn stream_did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            autoreleasepool(|_| {
+                if kind == SCStreamOutputType::Screen {
+                    self.ivars().screen(sample);
+                } else if kind == SCStreamOutputType::Audio {
+                    self.ivars().audio(sample);
+                }
+            });
         }
     }
-    Some(out)
+);
+
+impl StreamOutput {
+    fn new(handler: Handler) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(handler);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// A running capture: the stream plus the output object and queue it delivers to.
+struct Capture {
+    stream: Retained<SCStream>,
+    _output: Retained<StreamOutput>,
+    _queue: dispatch2::DispatchRetained<DispatchQueue>,
+}
+
+// ScreenCaptureKit's stream may be stopped from any thread.
+unsafe impl Send for Capture {}
+
+impl Capture {
+    fn stop(self) {
+        let _ = wait_for(|done| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(done)) });
+    }
 }
 
 pub struct ScreenSource {
     pub latest: Arc<LatestFrame>,
     mixer: Arc<AudioMixer>,
-    stream: Arc<Mutex<Option<SCStream>>>,
+    stream: Arc<Mutex<Option<Capture>>>,
     current: Arc<Mutex<Option<ScreenSettings>>>,
     video: Arc<AtomicBool>,
     errors: mpsc::Sender<String>,
@@ -148,13 +293,13 @@ impl ScreenSource {
                 return; // superseded by a newer request
             }
             if let Some(old) = stream_slot.lock().unwrap().take() {
-                let _ = old.stop_capture();
+                old.stop();
             }
             latest.set(None);
-            match open(&s, latest.clone(), mixer.clone(), video.clone()) {
-                Ok(stream) => {
+            match autoreleasepool(|_| open(&s, latest.clone(), mixer.clone(), video.clone())) {
+                Ok(capture) => {
                     mixer.system.reset();
-                    *stream_slot.lock().unwrap() = Some(stream);
+                    *stream_slot.lock().unwrap() = Some(capture);
                 }
                 Err(e) => {
                     *current.lock().unwrap() = None;
@@ -172,60 +317,109 @@ impl ScreenSource {
         std::thread::spawn(move || {
             let _w = worker.lock().unwrap();
             if let Some(old) = stream_slot.lock().unwrap().take() {
-                let _ = old.stop_capture();
+                old.stop();
             }
             latest.set(None);
         });
     }
 }
 
-fn open(s: &ScreenSettings, latest: Arc<LatestFrame>, mixer: Arc<AudioMixer>, video: Arc<AtomicBool>) -> Result<SCStream, String> {
-    let content = SCShareableContent::get().map_err(|e| e.to_string())?;
-    let displays = content.displays();
-    let display = displays
-        .iter()
-        .find(|d| s.display_id != 0 && d.display_id() == s.display_id)
-        .or_else(|| displays.first())
-        .ok_or("ディスプレイが見つかりません")?;
+fn open(s: &ScreenSettings, latest: Arc<LatestFrame>, mixer: Arc<AudioMixer>, video: Arc<AtomicBool>) -> Result<Capture, String> {
+    let content = shareable_content()?.0;
+    unsafe {
+        let displays = content.displays();
+        let display: Retained<SCDisplay> = displays
+            .iter()
+            .find(|d| s.display_id != 0 && d.displayID() == s.display_id)
+            .or_else(|| displays.firstObject())
+            .ok_or("ディスプレイが見つかりません")?;
 
-    // Exclude this app so the preview window does not appear inside the stream (mirror tunnel).
-    let pid = std::process::id() as i32;
-    let apps = content.applications();
-    let me: Vec<&SCRunningApplication> = apps.iter().filter(|a| a.process_id() == pid).collect();
-    let filter = SCContentFilter::create()
-        .with_display(display)
-        .with_excluding_applications(&me, &[])
-        .build()
-        .map_err(|e| e.to_string())?;
+        // Exclude this app so the preview window does not appear inside the stream (mirror tunnel).
+        let pid = std::process::id() as i32;
+        let me: Vec<Retained<SCRunningApplication>> =
+            content.applications().iter().filter(|a| a.processID() == pid).collect();
+        let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            &display,
+            &NSArray::from_retained_slice(&me),
+            &NSArray::<SCWindow>::new(),
+        );
 
-    let (w, h, interval) = if s.capture_video {
-        // Capture at a resolution that matches the output aspect-fit size of the display.
-        let scale = (s.width as f64 / display.width() as f64).min(s.height as f64 / display.height() as f64);
-        let w = (((display.width() as f64 * scale).round() as u32) & !1).max(2);
-        let h = (((display.height() as f64 * scale).round() as u32) & !1).max(2);
-        (w, h, CMTime::new(1, s.fps.max(1) as i32))
-    } else {
-        (64, 64, CMTime::new(1, 2))
-    };
-    let config = SCStreamConfiguration::new()
-        .with_width(w)
-        .with_height(h)
-        .with_minimum_frame_interval(&interval)
-        .with_pixel_format(PixelFormat::BGRA)
-        .with_queue_depth(5)
-        .with_shows_cursor(s.show_cursor)
-        .with_captures_audio(s.capture_audio)
-        .with_sample_rate(SAMPLE_RATE as i32)
-        .with_channel_count(CHANNELS as i32)
-        .with_excludes_current_process_audio(true);
+        let (dw, dh) = (display.width() as f64, display.height() as f64);
+        let (w, h, interval) = if s.capture_video {
+            // Capture at a resolution that matches the output aspect-fit size of the display.
+            let scale = (s.width as f64 / dw).min(s.height as f64 / dh);
+            let w = (((dw * scale).round() as u32) & !1).max(2);
+            let h = (((dh * scale).round() as u32) & !1).max(2);
+            (w, h, CMTime::new(1, s.fps.max(1) as i32))
+        } else {
+            (64, 64, CMTime::new(1, 2))
+        };
+        let config = SCStreamConfiguration::new();
+        config.setWidth(w as usize);
+        config.setHeight(h as usize);
+        config.setMinimumFrameInterval(interval);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        config.setQueueDepth(5);
+        config.setShowsCursor(s.show_cursor);
+        config.setCapturesAudio(s.capture_audio);
+        config.setSampleRate(SAMPLE_RATE as isize);
+        config.setChannelCount(CHANNELS as isize);
+        config.setExcludesCurrentProcessAudio(true);
 
-    video.store(s.capture_video, Ordering::Relaxed);
-    let mut stream = SCStream::new(&filter, &config).map_err(|e| e.to_string())?;
-    let handler = || Handler { latest: latest.clone(), mixer: mixer.clone(), video: video.clone() };
-    stream.add_output_handler(handler(), SCStreamOutputType::Screen).map_err(|e| e.to_string())?;
-    if s.capture_audio {
-        stream.add_output_handler(handler(), SCStreamOutputType::Audio).map_err(|e| e.to_string())?;
+        video.store(s.capture_video, Ordering::Relaxed);
+        let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None);
+        let output = StreamOutput::new(Handler { latest, mixer, video });
+        let queue = DispatchQueue::new("broadc4ster.screen", None);
+        let proto = ProtocolObject::from_ref(&*output);
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(proto, SCStreamOutputType::Screen, Some(&queue))
+            .map_err(|e| e.localizedDescription().to_string())?;
+        if s.capture_audio {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(proto, SCStreamOutputType::Audio, Some(&queue))
+                .map_err(|e| e.localizedDescription().to_string())?;
+        }
+        wait_for(|done| stream.startCaptureWithCompletionHandler(Some(done)))?;
+        Ok(Capture { stream, _output: output, _queue: queue })
     }
-    stream.start_capture().map_err(|e| e.to_string())?;
-    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs screen recording permission for the terminal running the tests.
+    #[test]
+    #[ignore]
+    fn captures_screen_frames() {
+        let list = displays();
+        assert!(!list.is_empty(), "no displays (is screen recording allowed?)");
+        let (tx, rx) = mpsc::channel();
+        let mixer = Arc::new(AudioMixer::default());
+        let source = ScreenSource::new(mixer.clone(), tx);
+        source.start(ScreenSettings {
+            display_id: list[0].id,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            show_cursor: true,
+            capture_video: true,
+            capture_audio: true,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while source.latest.get().is_none() && std::time::Instant::now() < deadline {
+            if let Ok(e) = rx.try_recv() {
+                panic!("{e}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let frame = source.latest.get().expect("no frame within 10 s");
+        assert!(frame.width() <= 1280 && frame.height() <= 720 && frame.width() > 0);
+        // System audio arrives even when silent.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(mixer.system.buffered_frames() > 0, "no system audio");
+        source.stop();
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
