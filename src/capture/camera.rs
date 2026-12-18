@@ -155,6 +155,10 @@ fn run_capture(
         .args(["-hide_banner", "-nostats", "-loglevel", "info", "-f", "avfoundation", "-framerate", rate])
         .arg("-i")
         .arg(format!("{index}:none"))
+        // Pass frames through as they arrive. Cameras report a 1000k fps time base, and
+        // ffmpeg's default constant-rate output pads to it with duplicate frames; when the app
+        // exits or is killed, that flush keeps ffmpeg (and the camera) busy for seconds.
+        .args(["-fps_mode", "passthrough"])
         // Keep frames small enough for real-time compositing.
         .args(["-vf", "scale='min(1920,iw)':-2", "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
