@@ -44,6 +44,39 @@ pub fn check(raw: &str, platform: Platform) -> KeyCheck {
     }
 }
 
+/// Checks the URL and key of a custom destination. Any key format is accepted, but a URL in
+/// the key field or whitespace is certainly a mistake.
+pub fn check_custom(server: &str, key: &str) -> KeyCheck {
+    let server = server.trim();
+    let lower = server.to_ascii_lowercase();
+    if server.is_empty() {
+        return KeyCheck::Invalid("サーバーURLが未設定です".into());
+    }
+    if !["rtmp://", "rtmps://", "srt://"].iter().any(|p| lower.starts_with(p)) {
+        return KeyCheck::Invalid("サーバーURLは rtmp://、rtmps://、srt:// のいずれかで始めてください".into());
+    }
+    if server.chars().any(char::is_whitespace) {
+        return KeyCheck::Invalid("サーバーURLに空白が含まれています".into());
+    }
+    let key = key.trim();
+    if key.contains("://") {
+        return KeyCheck::Invalid("キーの欄に URL が入っています。サーバーURLの欄に入れてください".into());
+    }
+    if key.chars().any(char::is_whitespace) {
+        return KeyCheck::Invalid("キーの途中に空白や改行が含まれています。コピーし直してください".into());
+    }
+    if lower.starts_with("srt://") {
+        if !key.is_empty() {
+            return KeyCheck::Warning("SRT ではキーは使われません。streamid などは URL に含めてください".into());
+        }
+        return KeyCheck::Ok;
+    }
+    if key.is_empty() {
+        return KeyCheck::Warning("キーが空です。URL にキーまで含めた場合はこのままで構いません".into());
+    }
+    KeyCheck::Ok
+}
+
 /// `^[A-Za-z0-9]{4}(-[A-Za-z0-9]{4}){3,4}$`
 fn youtube_format(key: &str) -> bool {
     let groups: Vec<&str> = key.split('-').collect();
@@ -86,7 +119,15 @@ impl Diagnostics {
             return None;
         }
         let at = line.find("Error opening ")?;
-        let rest = &line[at + "Error opening ".len()..];
+        let mut rest = &line[at + "Error opening ".len()..];
+        // ffmpeg 7+ says "Error opening output <url>: <reason>", then repeats it without the
+        // reason as "Error opening output file <url>.", which adds nothing.
+        if rest.starts_with("output file ") {
+            return None;
+        }
+        if let Some(r) = rest.strip_prefix("output ") {
+            rest = r;
+        }
         let target = self.targets.iter().find(|t| !t.server.is_empty() && rest.starts_with(&t.server))?;
         let name = &target.label;
         let lower = line.to_lowercase();
@@ -122,6 +163,17 @@ impl Diagnostics {
         if self.network.len() > 8 {
             self.network.remove(0);
         }
+    }
+
+    /// Why a destination that was live stopped, from its last log lines.
+    pub fn explain_drop(&self, label: &str, tail: &str) -> String {
+        let reason = tail
+            .lines()
+            .rev()
+            .map(|l| l.rsplit("] ").next().unwrap_or(l).trim())
+            .find(|l| !l.is_empty() && !l.starts_with("frame=") && !l.starts_with("size="))
+            .unwrap_or("接続が閉じられました");
+        format!("{label} との接続が切れました（{reason}）")
     }
 
     /// Explains every destination failure in `lines` (read afresh), without duplicates.
@@ -168,6 +220,16 @@ mod tests {
     }
 
     #[test]
+    fn custom_destinations() {
+        assert!(matches!(check_custom("", "k"), KeyCheck::Invalid(_)));
+        assert!(matches!(check_custom("http://x", "k"), KeyCheck::Invalid(_)));
+        assert_eq!(check_custom("rtmp://x/app", "short"), KeyCheck::Ok);
+        assert!(matches!(check_custom("rtmp://x/app", "rtmp://x"), KeyCheck::Invalid(_)));
+        assert!(matches!(check_custom("rtmp://x/app", ""), KeyCheck::Warning(_)));
+        assert_eq!(check_custom("srt://x:9000?streamid=a", ""), KeyCheck::Ok);
+    }
+
+    #[test]
     fn explains_ffmpeg_errors() {
         // Lines as ffmpeg 9 prints them with `-f tee -use_fifo 1` (keys already masked).
         let targets = vec![
@@ -190,6 +252,13 @@ mod tests {
         let all = d.explain_all(dns);
         assert_eq!(all.len(), 1);
         assert!(all[0].starts_with("Kick のサーバーに接続できませんでした（ホスト名が見つかりません）"), "{}", all[0]);
+
+        // ffmpeg 9 with one process per destination.
+        let mut d9 = Diagnostics::new(vec![Target { label: "Twitch".into(), server: "rtmp://127.0.0.1:1/app".into() }]);
+        assert_eq!(d9.feed("[tcp @ 0x1] Connection to tcp://127.0.0.1:1?tcp_nodelay=0 failed: Connection refused"), None);
+        let m = d9.feed("[out#0/flv @ 0x2] Error opening output rtmp://127.0.0.1:1/app/••••: Connection refused").unwrap();
+        assert!(m.starts_with("Twitch のサーバーに接続できませんでした（Connection refused）"), "{m}");
+        assert_eq!(d9.explain_all(["Error opening output file rtmp://127.0.0.1:1/app/••••."]).len(), 0);
 
         assert_eq!(d.feed("frame=1 fps=30"), None);
         assert_eq!(d.feed("[fifo @ 0x4] Error opening /tmp/x.mkv: Permission denied"), None);

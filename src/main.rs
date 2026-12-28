@@ -2,6 +2,8 @@ mod capture;
 mod chat;
 mod config;
 mod engine;
+mod health;
+mod hotkeys;
 mod keychain;
 mod keycheck;
 mod render;

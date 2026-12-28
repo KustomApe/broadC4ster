@@ -110,6 +110,24 @@ impl BgmPlayer {
 
 // MARK: decoding
 
+/// Decodes a whole (short) file to 48 kHz stereo, for sound effects. Stops after `max_seconds`.
+pub fn decode_all(path: &str, max_seconds: f64) -> Result<Vec<f32>, String> {
+    let mut r = TrackReader::open(path, 0.0)?;
+    let limit = (max_seconds * SAMPLE_RATE as f64) as usize * 2;
+    let mut out = Vec::new();
+    while let Some(chunk) = r.next_chunk() {
+        out.extend_from_slice(&chunk);
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err("音声を読み込めません".into());
+    }
+    Ok(out)
+}
+
 struct TrackReader {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
@@ -543,8 +561,6 @@ impl Worker {
         let excess = self.history.len().saturating_sub(100);
         self.history.drain(..excess);
     }
-
-    // MARK: decoding
 
     /// Replaces playback with `path` from `seconds`.
     fn load(&mut self, path: &str, seconds: f64, autoplay: bool, record_history: bool, attempts: usize) {

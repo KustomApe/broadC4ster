@@ -5,7 +5,7 @@
 //! `nextPageToken`. Each (re)connection costs 5 quota units, the same as one `list` poll.
 
 use super::{ChatMessage, ConnState, Reporter};
-use crate::config::{Platform, YouTubeChatMode};
+use crate::config::{AlertKind, Platform, YouTubeChatMode};
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -388,6 +388,7 @@ pub async fn run(api_key: String, video: String, min_interval: f64, mode: YouTub
         r.state(ConnState::Connecting);
         let result = async {
             let chat_id = c.fetch_chat_id(&video_id).await?;
+            r.chat_id(Some(chat_id.clone()));
             r.state(ConnState::Connected);
             if use_stream {
                 match c.stream_loop(&chat_id).await {
@@ -424,10 +425,12 @@ pub fn message(item: &Value) -> Option<ChatMessage> {
     let kind = snippet["type"].as_str().unwrap_or("");
     let mut text = snippet["displayMessage"].as_str().unwrap_or("").to_string();
     let mut highlight = None;
+    let mut alert = None;
     match kind {
         "superChatEvent" => {
             let d = &snippet["superChatDetails"];
             highlight = Some(format!("💴 {}", d["amountDisplayString"].as_str().unwrap_or("")));
+            alert = Some(AlertKind::SuperChat);
             if let Some(c) = d["userComment"].as_str() {
                 text = c.to_string();
             }
@@ -435,11 +438,30 @@ pub fn message(item: &Value) -> Option<ChatMessage> {
         "superStickerEvent" => {
             let d = &snippet["superStickerDetails"];
             highlight = Some(format!("💴 {} ステッカー", d["amountDisplayString"].as_str().unwrap_or("")));
+            alert = Some(AlertKind::SuperChat);
         }
-        "newSponsorEvent" | "memberMilestoneChatEvent" | "membershipGiftingEvent" | "giftMembershipReceivedEvent" => {
-            highlight = Some("★ メンバー".into())
+        "newSponsorEvent" => {
+            highlight = Some("★ 新規メンバー".into());
+            alert = Some(AlertKind::Membership);
         }
-        "giftEvent" => highlight = Some("🎁 ギフト".into()),
+        "memberMilestoneChatEvent" => {
+            let months = snippet["memberMilestoneChatDetails"]["memberMonth"].as_i64().unwrap_or(0);
+            highlight = Some(if months > 0 { format!("★ メンバー {months} か月") } else { "★ メンバー".into() });
+            alert = Some(AlertKind::Membership);
+            if let Some(c) = snippet["memberMilestoneChatDetails"]["userComment"].as_str() {
+                text = c.to_string();
+            }
+        }
+        "membershipGiftingEvent" => {
+            let n = snippet["membershipGiftingDetails"]["giftMembershipsCount"].as_i64().unwrap_or(1);
+            highlight = Some(format!("🎁 メンバーシップ {n} 件をギフト"));
+            alert = Some(AlertKind::Gift);
+        }
+        "giftMembershipReceivedEvent" => highlight = Some("★ メンバー（ギフト）".into()),
+        "giftEvent" => {
+            highlight = Some("🎁 ギフト".into());
+            alert = Some(AlertKind::Gift);
+        }
         "tombstone" | "userBannedEvent" | "pollEvent" | "sponsorOnlyModeStartedEvent" | "sponsorOnlyModeEndedEvent" => {
             return None;
         }
@@ -459,6 +481,7 @@ pub fn message(item: &Value) -> Option<ChatMessage> {
     m.is_owner = author["isChatOwner"].as_bool().unwrap_or(false);
     m.is_member = author["isChatSponsor"].as_bool().unwrap_or(false);
     m.highlight = highlight;
+    m.alert = alert;
     Some(m)
 }
 

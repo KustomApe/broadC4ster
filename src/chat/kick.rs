@@ -1,7 +1,7 @@
 //! Kick chat over its (unofficial) Pusher WebSocket.
 
 use super::{ChatMessage, ConnState, Reporter};
-use crate::config::{Platform, Rgba};
+use crate::config::{AlertKind, Platform, Rgba};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -19,9 +19,10 @@ const KNOWN_KEYS: [&str; 3] = ["34bf7a0ff419a2a775b9", "32cbd69e4b950bf97679", "
 
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
-async fn resolve_room_id(channel: &str, manual: &str) -> Result<String, String> {
+/// The chatroom ID and, when known, the channel ID (subscription and host events arrive on it).
+async fn resolve_room_id(channel: &str, manual: &str) -> Result<(String, Option<String>), String> {
     if !manual.is_empty() {
-        return Ok(manual.to_string());
+        return Ok((manual.to_string(), None));
     }
     if channel.is_empty() {
         return Err("チャンネル名が未設定です".into());
@@ -37,11 +38,13 @@ async fn resolve_room_id(channel: &str, manual: &str) -> Result<String, String> 
         .json()
         .await
         .map_err(|_| err())?;
-    match &v["chatroom"]["id"] {
-        Value::Number(n) => Ok(n.to_string()),
-        Value::String(s) => Ok(s.clone()),
-        _ => Err(err()),
-    }
+    let id = |x: &Value| match x {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    let room = id(&v["chatroom"]["id"]).ok_or_else(err)?;
+    Ok((room, id(&v["id"])))
 }
 
 pub async fn run(p: KickParams, r: Reporter) {
@@ -60,7 +63,8 @@ pub async fn run(p: KickParams, r: Reporter) {
     loop {
         r.state(ConnState::Connecting);
         let result: Result<(), String> = async {
-            let room = resolve_room_id(&channel, &manual).await?;
+            let (room, channel_id) = resolve_room_id(&channel, &manual).await?;
+            let mut seen: std::collections::VecDeque<String> = Default::default();
             let key = &keys[key_index % keys.len()];
             let url = format!("wss://ws-{cluster}.pusher.com/app/{key}?protocol=7&client=js&version=8.4.0&flash=false");
             let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| e.to_string())?;
@@ -74,8 +78,14 @@ pub async fn run(p: KickParams, r: Reporter) {
                 let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                 match v["event"].as_str().unwrap_or("") {
                     "pusher:connection_established" => {
-                        let sub = json!({"event": "pusher:subscribe", "data": {"auth": "", "channel": format!("chatrooms.{room}.v2")}});
-                        let _ = write.send(Message::Text(sub.to_string().into())).await;
+                        let mut channels = vec![format!("chatrooms.{room}.v2"), format!("chatrooms.{room}")];
+                        if let Some(c) = &channel_id {
+                            channels.push(format!("channel.{c}"));
+                        }
+                        for ch in channels {
+                            let sub = json!({"event": "pusher:subscribe", "data": {"auth": "", "channel": ch}});
+                            let _ = write.send(Message::Text(sub.to_string().into())).await;
+                        }
                     }
                     "pusher_internal:subscription_succeeded" => r.state(ConnState::Connected),
                     "pusher:ping" => {
@@ -95,11 +105,24 @@ pub async fn run(p: KickParams, r: Reporter) {
                     "App\\Events\\ChatMessageEvent" => {
                         if let Some(data) = v["data"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
                             if let Some(m) = message(&data) {
+                                // The same message can arrive on more than one subscribed channel.
+                                if !seen.contains(&m.id) {
+                                    seen.push_back(m.id.clone());
+                                    if seen.len() > 500 {
+                                        seen.pop_front();
+                                    }
+                                    r.message(m);
+                                }
+                            }
+                        }
+                    }
+                    event => {
+                        if let Some(data) = v["data"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                            if let Some(m) = event_message(event, &data) {
                                 r.message(m);
                             }
                         }
                     }
-                    _ => {}
                 }
             }
             Err("接続が切れました".into())
@@ -135,8 +158,53 @@ pub fn message(d: &Value) -> Option<ChatMessage> {
     Some(m)
 }
 
+/// Subscriptions, gifted subscriptions, hosts and Kicks, as highlighted messages that raise alerts.
+pub fn event_message(event: &str, d: &Value) -> Option<ChatMessage> {
+    let name = event.rsplit('\\').next().unwrap_or(event);
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let (author, highlight, text, kind) = match name {
+        "SubscriptionEvent" => {
+            let months = d["months"].as_i64().unwrap_or(0);
+            let h = if months > 1 { format!("⭐ サブスク {months} か月") } else { "⭐ サブスク".into() };
+            (s(&d["username"]), h, String::new(), AlertKind::Membership)
+        }
+        "GiftedSubscriptionsEvent" => {
+            let n = d["gifted_usernames"].as_array().map(|a| a.len()).unwrap_or(1);
+            (s(&d["gifter_username"]), format!("🎁 サブスク {n} 件をギフト"), String::new(), AlertKind::Gift)
+        }
+        "StreamHostEvent" => {
+            let viewers = d["number_viewers"].as_i64().unwrap_or(0);
+            (s(&d["host_username"]), format!("🚀 {viewers} 人でホスト"), s(&d["optional_message"]), AlertKind::Raid)
+        }
+        n if n.contains("KicksGifted") => {
+            let amount = d["gift"]["amount"].as_i64().or_else(|| d["amount"].as_i64()).unwrap_or(0);
+            let who = if d["sender"]["username"].is_string() { s(&d["sender"]["username"]) } else { s(&d["username"]) };
+            (who, format!("💎 {amount} Kicks"), s(&d["message"]), AlertKind::Bits)
+        }
+        _ => return None,
+    };
+    if author.is_empty() {
+        return None;
+    }
+    let mut m = ChatMessage::new(None, Platform::Kick, author, None, text);
+    m.highlight = Some(highlight);
+    m.alert = Some(kind);
+    Some(m)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subscription_and_host_events() {
+        let m = event_message("App\\Events\\SubscriptionEvent", &json!({"username": "fan", "months": 3})).unwrap();
+        assert_eq!(m.alert, Some(AlertKind::Membership));
+        assert_eq!(m.highlight.as_deref(), Some("⭐ サブスク 3 か月"));
+        let g = event_message("App\\Events\\GiftedSubscriptionsEvent", &json!({"gifter_username": "g", "gifted_usernames": ["a", "b"]})).unwrap();
+        assert_eq!(g.highlight.as_deref(), Some("🎁 サブスク 2 件をギフト"));
+        assert!(event_message("App\\Events\\StreamHostEvent", &json!({"host_username": "h", "number_viewers": 12})).is_some());
+        assert!(event_message("App\\Events\\PinnedMessageCreatedEvent", &json!({})).is_none());
+    }
+
     use super::*;
 
     #[test]

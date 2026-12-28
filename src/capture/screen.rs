@@ -8,7 +8,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
-use objc2_core_foundation::{CFArray, CFRetained};
+use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMBlockBuffer, CMSampleBuffer, CMTime, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
@@ -50,15 +50,88 @@ pub fn displays() -> Vec<DisplayInfo> {
     })
 }
 
+/// A window that can be captured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub app: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowInfo {
+    pub fn label(&self) -> String {
+        if self.title.is_empty() { self.app.clone() } else { format!("{} — {}", self.app, self.title) }
+    }
+}
+
+/// Windows on screen in the normal layer, other than this app's, front to back.
+pub fn windows() -> Vec<WindowInfo> {
+    let Ok(content) = shareable_content() else { return Vec::new() };
+    let pid = std::process::id() as i32;
+    autoreleasepool(|_| unsafe {
+        content
+            .0
+            .windows()
+            .iter()
+            .filter(|w| w.isOnScreen() && w.windowLayer() == 0)
+            .filter_map(|w| {
+                let app = w.owningApplication()?;
+                if app.processID() == pid {
+                    return None;
+                }
+                let f = w.frame();
+                if f.size.width < 80.0 || f.size.height < 60.0 {
+                    return None;
+                }
+                Some(WindowInfo {
+                    id: w.windowID(),
+                    app: app.applicationName().to_string(),
+                    title: w.title().map(|t| t.to_string()).unwrap_or_default(),
+                    width: f.size.width as u32,
+                    height: f.size.height as u32,
+                })
+            })
+            .collect()
+    })
+}
+
+/// Which window to capture. The ID changes when the app restarts, so the app name and title
+/// pick the window again then.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct WindowChoice {
+    pub id: u32,
+    pub app: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenSettings {
     pub display_id: u32,
+    /// Capture one window instead of the display.
+    pub window: Option<WindowChoice>,
+    /// Part of the picture to keep, normalized (x, y, w, h).
+    pub crop: Option<[f64; 4]>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub show_cursor: bool,
     pub capture_video: bool,
     pub capture_audio: bool,
+}
+
+/// Picks a window: by ID, else by app and title, else the app's frontmost window.
+fn find_window(list: &[Retained<SCWindow>], want: &WindowChoice) -> Option<Retained<SCWindow>> {
+    unsafe {
+        let app_of = |w: &SCWindow| w.owningApplication().map(|a| a.applicationName().to_string()).unwrap_or_default();
+        let title_of = |w: &SCWindow| w.title().map(|t| t.to_string()).unwrap_or_default();
+        list.iter()
+            .find(|w| want.id != 0 && w.windowID() == want.id)
+            .or_else(|| list.iter().find(|w| !want.app.is_empty() && app_of(w) == want.app && title_of(w) == want.title))
+            .or_else(|| list.iter().find(|w| !want.app.is_empty() && app_of(w) == want.app && w.isOnScreen() && w.windowLayer() == 0))
+            .cloned()
+    }
 }
 
 /// Hands an Objective-C object to another thread. ScreenCaptureKit's objects may be used from
@@ -338,16 +411,38 @@ fn open(s: &ScreenSettings, latest: Arc<LatestFrame>, mixer: Arc<AudioMixer>, vi
         let pid = std::process::id() as i32;
         let me: Vec<Retained<SCRunningApplication>> =
             content.applications().iter().filter(|a| a.processID() == pid).collect();
-        let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-            SCContentFilter::alloc(),
-            &display,
-            &NSArray::from_retained_slice(&me),
-            &NSArray::<SCWindow>::new(),
-        );
+        let window = match (&s.window, s.capture_video) {
+            (Some(want), true) => {
+                let list: Vec<Retained<SCWindow>> = content.windows().iter().collect();
+                Some(find_window(&list, want).ok_or_else(|| {
+                    let name = if want.title.is_empty() { want.app.clone() } else { format!("{} — {}", want.app, want.title) };
+                    format!("キャプチャするウィンドウ「{name}」が見つかりません。アプリが開いているか確認してください")
+                })?)
+            }
+            _ => None,
+        };
+        let filter = match &window {
+            Some(w) => SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), w),
+            None => SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &NSArray::from_retained_slice(&me),
+                &NSArray::<SCWindow>::new(),
+            ),
+        };
 
-        let (dw, dh) = (display.width() as f64, display.height() as f64);
+        // The picture in points: the whole display or window, or the cropped part of it.
+        let (fw, fh) = match &window {
+            Some(w) => (w.frame().size.width, w.frame().size.height),
+            None => (display.width() as f64, display.height() as f64),
+        };
+        let source = s.crop.map(|[x, y, w, h]| CGRect {
+            origin: CGPoint { x: (x * fw).round(), y: (y * fh).round() },
+            size: CGSize { width: (w * fw).round().max(2.0), height: (h * fh).round().max(2.0) },
+        });
+        let (dw, dh) = source.map(|r| (r.size.width, r.size.height)).unwrap_or((fw, fh));
         let (w, h, interval) = if s.capture_video {
-            // Capture at a resolution that matches the output aspect-fit size of the display.
+            // Capture at a resolution that matches the output aspect-fit size of the picture.
             let scale = (s.width as f64 / dw).min(s.height as f64 / dh);
             let w = (((dw * scale).round() as u32) & !1).max(2);
             let h = (((dh * scale).round() as u32) & !1).max(2);
@@ -362,6 +457,9 @@ fn open(s: &ScreenSettings, latest: Arc<LatestFrame>, mixer: Arc<AudioMixer>, vi
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
         config.setQueueDepth(5);
         config.setShowsCursor(s.show_cursor);
+        if let Some(r) = source {
+            config.setSourceRect(r);
+        }
         config.setCapturesAudio(s.capture_audio);
         config.setSampleRate(SAMPLE_RATE as isize);
         config.setChannelCount(CHANNELS as isize);
@@ -400,6 +498,8 @@ mod tests {
         let source = ScreenSource::new(mixer.clone(), tx);
         source.start(ScreenSettings {
             display_id: list[0].id,
+            window: None,
+            crop: None,
             width: 1280,
             height: 720,
             fps: 30,

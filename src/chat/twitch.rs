@@ -1,7 +1,7 @@
 //! Twitch chat: anonymous IRC over WebSocket (read-only, no login needed).
 
 use super::{ChatMessage, ConnState, Reporter};
-use crate::config::{Platform, Rgba};
+use crate::config::{AlertKind, Platform, Rgba};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -117,12 +117,28 @@ pub fn parse(line: &str) -> Option<ChatMessage> {
     let badges = tags.get("badges").cloned().unwrap_or_default();
 
     let mut highlight = None;
+    let mut alert = None;
     if let Some(bits) = tags.get("bits").filter(|b| !b.is_empty()) {
         highlight = Some(format!("💎 {bits} Bits"));
+        alert = Some(AlertKind::Bits);
     }
     if is_notice {
         let sys = tags.get("system-msg").cloned().unwrap_or_else(|| "通知".into());
-        highlight = Some("★".into());
+        let param = |k: &str| tags.get(k).cloned().unwrap_or_default();
+        let (h, a) = match tags.get("msg-id").map(String::as_str).unwrap_or("") {
+            "sub" | "resub" => {
+                let months = param("msg-param-cumulative-months");
+                (if months.is_empty() || months == "0" { "⭐ サブスク".to_string() } else { format!("⭐ サブスク {months} か月") }, Some(AlertKind::Membership))
+            }
+            "submysterygift" => (format!("🎁 サブスク {} 件をギフト", param("msg-param-mass-gift-count")), Some(AlertKind::Gift)),
+            // One gift of a mass gift: the mass gift itself already raised the alert.
+            "subgift" | "anonsubgift" if tags.contains_key("msg-param-community-gift-id") => ("🎁 ギフト".to_string(), None),
+            "subgift" | "anonsubgift" => (format!("🎁 {} さんへサブスクをギフト", param("msg-param-recipient-display-name")), Some(AlertKind::Gift)),
+            "raid" => (format!("🚀 {} 人でレイド", param("msg-param-viewerCount")), Some(AlertKind::Raid)),
+            _ => ("★".to_string(), None),
+        };
+        highlight = Some(h);
+        alert = a.or(alert);
         text = if text.is_empty() { sys } else { format!("{sys} — {text}") };
     }
 
@@ -137,6 +153,7 @@ pub fn parse(line: &str) -> Option<ChatMessage> {
     m.is_owner = badges.contains("broadcaster/");
     m.is_member = tags.get("subscriber").map(|s| s == "1").unwrap_or(false);
     m.highlight = highlight;
+    m.alert = alert;
     Some(m)
 }
 
@@ -153,6 +170,20 @@ mod tests {
         assert_eq!(m.id, "abc");
         assert!(m.is_owner && m.is_member && !m.is_moderator);
         assert_eq!(m.author_color, Some(Rgba::rgb(1.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn alerts_from_bits_subs_and_raids() {
+        let bits = "@bits=100;display-name=A;id=1 :a!a@a.tmi.twitch.tv PRIVMSG #c :cheer100 nice";
+        assert_eq!(parse(bits).unwrap().alert, Some(AlertKind::Bits));
+        let raid = "@display-name=Raider;msg-id=raid;msg-param-viewerCount=42;system-msg=42\\sraiders;id=2 :tmi.twitch.tv USERNOTICE #c";
+        let m = parse(raid).unwrap();
+        assert_eq!(m.alert, Some(AlertKind::Raid));
+        assert_eq!(m.highlight.as_deref(), Some("🚀 42 人でレイド"));
+        let resub = "@display-name=S;msg-id=resub;msg-param-cumulative-months=7;system-msg=x;id=3 :tmi.twitch.tv USERNOTICE #c :hi";
+        assert_eq!(parse(resub).unwrap().alert, Some(AlertKind::Membership));
+        let part = "@display-name=G;msg-id=subgift;msg-param-community-gift-id=99;system-msg=x;id=4 :tmi.twitch.tv USERNOTICE #c";
+        assert_eq!(parse(part).unwrap().alert, None, "part of a mass gift");
     }
 
     #[test]

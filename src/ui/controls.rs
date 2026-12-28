@@ -2,17 +2,20 @@
 
 use super::App;
 use crate::capture::bgm;
-use crate::config::{BackgroundSource, BgmRepeat, CameraShape, Rgba, SegmentationQuality, VoicePreset};
+use crate::config::{BackgroundSource, BgmRepeat, CameraShape, CaptureTarget, Rgba, SegmentationQuality, VoicePreset};
 use eframe::egui::{self, Color32, RichText};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Scene,
+    Scenes,
+    Layers,
     Camera,
     Comments,
     Audio,
     Effects,
     Bgm,
+    Sounds,
 }
 
 /// UI state of the BGM tab.
@@ -27,12 +30,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         for (t, label) in [
-            (Tab::Scene, "シーン"),
+            (Tab::Scene, "背景"),
+            (Tab::Scenes, "シーン切替"),
+            (Tab::Layers, "レイヤー"),
             (Tab::Camera, "カメラ（円抜き）"),
             (Tab::Comments, "コメント表示"),
             (Tab::Audio, "音声"),
             (Tab::Effects, "音声エフェクト"),
             (Tab::Bgm, "BGM"),
+            (Tab::Sounds, "効果音"),
         ] {
             ui.selectable_value(&mut app.control_tab, t, label);
         }
@@ -40,6 +46,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.control_tab {
         Tab::Scene => scene(app, ui),
+        Tab::Scenes => super::studio::scenes_tab(app, ui),
+        Tab::Layers => super::studio::layers_tab(app, ui),
+        Tab::Sounds => super::studio::sounds_tab(app, ui),
         Tab::Camera => camera(app, ui),
         Tab::Comments => comments(app, ui),
         Tab::Audio => audio(app, ui),
@@ -79,7 +88,7 @@ pub fn color_button(ui: &mut egui::Ui, c: &mut Rgba) {
 }
 
 /// The chosen image file, with buttons to pick another or clear it.
-fn image_field(ui: &mut egui::Ui, title: &str, path: &mut String) {
+pub fn image_field(ui: &mut egui::Ui, title: &str, path: &mut String) {
     ui.horizontal(|ui| {
         ui.add_sized([96.0, 18.0], egui::Label::new(title));
         let name = std::path::Path::new(path.as_str())
@@ -110,14 +119,72 @@ fn scene(app: &mut App, ui: &mut egui::Ui) {
             });
             match v.background {
                 BackgroundSource::Screen => {
-                    let current = app.engine.displays.iter().find(|d| d.id == v.display_id).map(|d| d.name.clone());
-                    egui::ComboBox::from_label("ディスプレイ").selected_text(current.unwrap_or_else(|| "メインディスプレイ".into())).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut v.display_id, 0, "メインディスプレイ");
-                        for d in &app.engine.displays {
-                            ui.selectable_value(&mut v.display_id, d.id, &d.name);
-                        }
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut v.capture_target, CaptureTarget::Display, "画面全体");
+                        ui.selectable_value(&mut v.capture_target, CaptureTarget::Window, "ウィンドウ");
                     });
+                    if v.capture_target == CaptureTarget::Display {
+                        let current = app.engine.displays.iter().find(|d| d.id == v.display_id).map(|d| d.name.clone());
+                        egui::ComboBox::from_label("ディスプレイ").selected_text(current.unwrap_or_else(|| "メインディスプレイ".into())).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut v.display_id, 0, "メインディスプレイ");
+                            for d in &app.engine.displays {
+                                ui.selectable_value(&mut v.display_id, d.id, &d.name);
+                            }
+                        });
+                    } else {
+                        let current = if v.window_app.is_empty() {
+                            "未選択".to_string()
+                        } else if v.window_title.is_empty() {
+                            v.window_app.clone()
+                        } else {
+                            format!("{} — {}", v.window_app, v.window_title)
+                        };
+                        let mut refresh = false;
+                        ui.horizontal(|ui| {
+                            let r = egui::ComboBox::from_id_salt("capture_window")
+                                .width(260.0)
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    if app.engine.windows.is_empty() {
+                                        ui.label(RichText::new("ウィンドウが見つかりません").weak());
+                                    }
+                                    for w in &app.engine.windows {
+                                        let sel = w.id == v.window_id;
+                                        let text = format!("{}  ({}×{})", w.label(), w.width, w.height);
+                                        if ui.selectable_label(sel, text).clicked() {
+                                            v.window_id = w.id;
+                                            v.window_app = w.app.clone();
+                                            v.window_title = w.title.clone();
+                                        }
+                                    }
+                                });
+                            if r.response.clicked() {
+                                refresh = true;
+                            }
+                            if ui.small_button("⟳").on_hover_text("ウィンドウの一覧を更新").clicked() {
+                                refresh = true;
+                            }
+                        });
+                        if refresh {
+                            app.engine.refresh_windows();
+                        }
+                        ui.label(RichText::new("ほかのウィンドウが重なっても、選んだウィンドウだけが映ります。").small().weak());
+                    }
                     ui.checkbox(&mut v.show_cursor, "マウスカーソルを表示");
+                    ui.checkbox(&mut v.crop_enabled, "範囲を切り取る");
+                    if v.crop_enabled {
+                        slider(ui, "左", &mut v.crop_x, 0.0..=0.95, percent);
+                        slider(ui, "上", &mut v.crop_y, 0.0..=0.95, percent);
+                        slider(ui, "幅", &mut v.crop_w, 0.05..=1.0, percent);
+                        slider(ui, "高さ", &mut v.crop_h, 0.05..=1.0, percent);
+                        ui.horizontal(|ui| {
+                            for (label, r) in [("左半分", [0.0, 0.0, 0.5, 1.0]), ("右半分", [0.5, 0.0, 0.5, 1.0]), ("中央", [0.125, 0.125, 0.75, 0.75]), ("全体", [0.0, 0.0, 1.0, 1.0])] {
+                                if ui.small_button(label).clicked() {
+                                    [v.crop_x, v.crop_y, v.crop_w, v.crop_h] = r;
+                                }
+                            }
+                        });
+                    }
                 }
                 BackgroundSource::Image => {
                     image_field(ui, "画像", &mut v.background_image_path);
