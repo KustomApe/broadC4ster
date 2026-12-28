@@ -12,6 +12,9 @@ pub struct LocalAudio {
     pub bgm: AudioRing,
     bgm_volume: AtomicU32,
     monitor_on: AtomicBool,
+    /// Sound effects heard locally.
+    pub sfx: super::audio::VoiceBank,
+    sfx_volume: AtomicU32,
 }
 
 impl Default for LocalAudio {
@@ -20,6 +23,8 @@ impl Default for LocalAudio {
             bgm: AudioRing::with_limits(7_200, 24_000),
             bgm_volume: AtomicU32::new(0.5f32.to_bits()),
             monitor_on: AtomicBool::new(false),
+            sfx: Default::default(),
+            sfx_volume: AtomicU32::new(0.6f32.to_bits()),
         }
     }
 }
@@ -27,6 +32,9 @@ impl Default for LocalAudio {
 impl LocalAudio {
     pub fn set_bgm_volume(&self, v: f32) {
         self.bgm_volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+    pub fn set_sfx_volume(&self, v: f32) {
+        self.sfx_volume.store(v.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -77,6 +85,7 @@ impl AudioOutput {
                     drop(stream);
                     mixer.monitor.reset();
                     local.bgm.reset();
+                    local.sfx.stop_all();
                 }
                 Err(e) => {
                     let _ = errors.send(format!("音声を再生できません: {e}"));
@@ -123,6 +132,7 @@ fn build_stream(local: Arc<LocalAudio>, mixer: Arc<AudioMixer>) -> Result<cpal::
                     mixer.monitor.read_into(fresh, 1.0);
                 }
                 local.bgm.read_into(fresh, f32::from_bits(local.bgm_volume.load(Ordering::Relaxed)));
+                local.sfx.mix_into(fresh, f32::from_bits(local.sfx_volume.load(Ordering::Relaxed)));
             }
             for f in 0..frames {
                 let p = pos + f as f64 * ratio;

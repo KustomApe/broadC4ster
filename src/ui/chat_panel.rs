@@ -1,6 +1,7 @@
 //! Merged chat list with connection status, platform filter and spotlight.
 
 use super::App;
+use crate::chat::filter::{Verdict, user_entry};
 use crate::chat::{ChatMessage, ConnState};
 use crate::config::Platform;
 use eframe::egui::{self, Color32, RichText};
@@ -8,11 +9,61 @@ use eframe::egui::{self, Color32, RichText};
 pub struct ChatView {
     filter: Option<Platform>,
     auto_scroll: bool,
+    /// The comment being written.
+    draft: String,
+    /// Platforms to post to.
+    post_to: [bool; 3],
 }
 
 impl Default for ChatView {
     fn default() -> Self {
-        ChatView { filter: None, auto_scroll: true }
+        ChatView { filter: None, auto_scroll: true, draft: String::new(), post_to: [true; 3] }
+    }
+}
+
+/// The box for posting a comment, shown once an account is signed in.
+fn composer(app: &mut App, ui: &mut egui::Ui) {
+    let signed: Vec<(usize, Platform)> = Platform::ALL.iter().copied().enumerate().filter(|(_, p)| app.chat.can_post(*p)).collect();
+    if signed.is_empty() {
+        ui.label(RichText::new("設定 → チャット でログインすると、ここからコメントを投稿できます").small().weak());
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("投稿先").small());
+        for (i, p) in &signed {
+            let name = app.chat.account(*p).token.as_ref().map(|t| t.login.clone()).unwrap_or_default();
+            ui.checkbox(&mut app.chat_view.post_to[*i], RichText::new(p.display_name()).small()).on_hover_text(format!("{name} として投稿"));
+        }
+        if app.chat.sending > 0 {
+            ui.spinner();
+        }
+    });
+    let mut send = false;
+    ui.horizontal(|ui| {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut app.chat_view.draft)
+                .hint_text("コメントを入力（Enter で送信）")
+                .desired_width(ui.available_width() - 52.0)
+                .char_limit(500),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            send = true;
+            r.request_focus();
+        }
+        if ui.button("送信").clicked() {
+            send = true;
+        }
+    });
+    if send && !app.chat_view.draft.trim().is_empty() {
+        let to: Vec<Platform> = signed.iter().filter(|(i, _)| app.chat_view.post_to[*i]).map(|(_, p)| *p).collect();
+        if !to.is_empty() {
+            let clients = app.oauth_clients();
+            let text = std::mem::take(&mut app.chat_view.draft);
+            app.chat.post(&to, &text, &app.config.chat, &clients);
+        }
+    }
+    for (p, e) in &app.chat.send_errors {
+        ui.label(RichText::new(format!("{}: 送信できませんでした — {e}", p.display_name())).small().color(Color32::from_rgb(240, 90, 90)));
     }
 }
 
@@ -70,6 +121,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
 
+    egui::Panel::bottom("chat_composer").show(ui, |ui| {
+        ui.add_space(4.0);
+        composer(app, ui);
+        ui.add_space(2.0);
+    });
+
     let spotlight = app.chat.spotlight.as_ref().map(|(m, _)| m.clone());
     if let Some(s) = &spotlight {
         egui::Panel::bottom("spotlight_bar").show(ui, |ui| {
@@ -86,10 +143,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let filter = app.chat_view.filter;
-    let visible: Vec<ChatMessage> = app.chat.messages.iter().filter(|m| filter.is_none_or(|f| m.platform == f)).cloned().collect();
+    let visible: Vec<(ChatMessage, Verdict)> = app
+        .chat
+        .messages
+        .iter()
+        .filter(|m| filter.is_none_or(|f| m.platform == f))
+        .map(|m| (m.clone(), app.chat.filter.judge(m)))
+        .filter(|(_, v)| *v != Verdict::Hidden)
+        .collect();
+    let hidden = app.chat.messages.iter().filter(|m| app.chat.filter.judge(m) == Verdict::Hidden).count();
+    if hidden > 0 {
+        ui.label(RichText::new(format!("フィルターで {hidden} 件を非表示中")).small().weak());
+    }
     let mut clicked: Option<Option<ChatMessage>> = None;
+    let mut block_user: Option<String> = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(app.chat_view.auto_scroll).show(ui, |ui| {
-        for m in &visible {
+        for (m, verdict) in &visible {
+            let panel_only = *verdict == Verdict::PanelOnly;
             let is_spot = spotlight.as_ref().is_some_and(|s| s.id == m.id);
             let bg = if is_spot {
                 Color32::from_rgba_unmultiplied(255, 220, 0, 46)
@@ -120,7 +190,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 ui.label(RichText::new(m.received_wall.format("%H:%M").to_string()).size(9.0).weak());
                             });
                         });
-                        ui.add(egui::Label::new(&m.text).wrap());
+                        if panel_only {
+                            ui.add(egui::Label::new(RichText::new(&m.text).weak()).wrap()).on_hover_text("フィルターにより配信画面には表示されません");
+                        } else {
+                            ui.add(egui::Label::new(&m.text).wrap());
+                        }
                     });
                 });
             });
@@ -137,10 +211,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.ctx().copy_text(format!("{}: {}", m.author, m.text));
                     ui.close();
                 }
+                ui.separator();
+                if ui.button(format!("{} さんのコメントを非表示", m.author)).clicked() {
+                    block_user = Some(user_entry(m));
+                    ui.close();
+                }
             });
         }
     });
     if let Some(m) = clicked {
         app.spotlight(m);
+    }
+    if let Some(u) = block_user {
+        let f = &mut app.config.chat_filter;
+        f.enabled = true;
+        if !f.ng_users.contains(&u) {
+            f.ng_users.push(u);
+        }
     }
 }

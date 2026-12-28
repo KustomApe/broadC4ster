@@ -117,6 +117,61 @@ impl AudioRing {
     }
 }
 
+/// One sound being played (a sound effect or an alert sound), 48 kHz stereo.
+struct Voice {
+    samples: std::sync::Arc<Vec<f32>>,
+    pos: usize,
+    gain: f32,
+}
+
+/// Sounds playing at once, mixed in by whoever reads them (the stream mix or the local output).
+#[derive(Default)]
+pub struct VoiceBank {
+    voices: Mutex<Vec<Voice>>,
+}
+
+impl VoiceBank {
+    pub fn play(&self, samples: std::sync::Arc<Vec<f32>>, gain: f32) {
+        let mut v = self.voices.lock().unwrap();
+        // Bound the number of overlapping sounds.
+        if v.len() >= 16 {
+            v.remove(0);
+        }
+        v.push(Voice { samples, pos: 0, gain });
+    }
+
+    pub fn stop_all(&self) {
+        self.voices.lock().unwrap().clear();
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.voices.lock().unwrap().is_empty()
+    }
+
+    /// Adds the next `out.len() / 2` frames of every sound into `out`.
+    pub fn mix_into(&self, out: &mut [f32], master: f32) {
+        let mut v = self.voices.lock().unwrap();
+        for voice in v.iter_mut() {
+            let left = voice.samples.len().saturating_sub(voice.pos);
+            let n = left.min(out.len());
+            let g = voice.gain * master;
+            for (o, s) in out[..n].iter_mut().zip(&voice.samples[voice.pos..voice.pos + n]) {
+                *o += s * g;
+            }
+            voice.pos += n;
+        }
+        v.retain(|voice| voice.pos < voice.samples.len());
+    }
+}
+
+/// Which source a mute applies to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    Mic,
+    System,
+    Bgm,
+}
+
 #[derive(Clone, Copy)]
 struct MixSettings {
     mic_gain: f32,
@@ -125,11 +180,29 @@ struct MixSettings {
     bgm_gain: f32,
     ducking: bool,
     duck_level: f32,
+    sfx_gain: f32,
+    mic_muted: bool,
+    system_muted: bool,
+    bgm_muted: bool,
+    /// The break screen mutes the microphone without touching the user's own mute.
+    break_mutes_mic: bool,
 }
 
 impl Default for MixSettings {
     fn default() -> Self {
-        MixSettings { mic_gain: 1.0, system_gain: 0.0, monitor_on: false, bgm_gain: 0.35, ducking: true, duck_level: 0.35 }
+        MixSettings {
+            mic_gain: 1.0,
+            system_gain: 0.0,
+            monitor_on: false,
+            bgm_gain: 0.35,
+            ducking: true,
+            duck_level: 0.35,
+            sfx_gain: 1.0,
+            mic_muted: false,
+            system_muted: false,
+            bgm_muted: false,
+            break_mutes_mic: false,
+        }
     }
 }
 
@@ -148,6 +221,8 @@ pub struct AudioMixer {
     pub bgm: AudioRing,
     /// Processed microphone (after effects and gain) for the headphone monitor.
     pub monitor: AudioRing,
+    /// Sound effects and alert sounds for the stream.
+    pub sfx: VoiceBank,
     settings: Mutex<MixSettings>,
     effects_config: Mutex<Option<crate::config::VoiceEffectsConfig>>,
     render: Mutex<RenderState>,
@@ -162,6 +237,7 @@ impl Default for AudioMixer {
             system: AudioRing::default(),
             bgm: AudioRing::with_limits(7_200, 24_000),
             monitor: AudioRing::default(),
+            sfx: VoiceBank::default(),
             settings: Mutex::new(MixSettings::default()),
             effects_config: Mutex::new(None),
             render: Mutex::new(RenderState { effects: VoiceEffectChain::default(), duck: 1.0, duck_hold_frames: 0, mic_peak: 0.0 }),
@@ -187,6 +263,32 @@ impl AudioMixer {
         s.duck_level = c.duck_level as f32;
     }
 
+    pub fn set_sfx_volume(&self, v: f32) {
+        self.settings.lock().unwrap().sfx_gain = v;
+    }
+
+    pub fn set_muted(&self, ch: Channel, muted: bool) {
+        let mut s = self.settings.lock().unwrap();
+        match ch {
+            Channel::Mic => s.mic_muted = muted,
+            Channel::System => s.system_muted = muted,
+            Channel::Bgm => s.bgm_muted = muted,
+        }
+    }
+
+    pub fn is_muted(&self, ch: Channel) -> bool {
+        let s = self.settings.lock().unwrap();
+        match ch {
+            Channel::Mic => s.mic_muted,
+            Channel::System => s.system_muted,
+            Channel::Bgm => s.bgm_muted,
+        }
+    }
+
+    pub fn set_break_mute(&self, on: bool) {
+        self.settings.lock().unwrap().break_mutes_mic = on;
+    }
+
     pub fn set_monitoring(&self, on: bool) {
         self.settings.lock().unwrap().monitor_on = on;
         self.monitor.reset();
@@ -210,11 +312,12 @@ impl AudioMixer {
         let mut mic = vec![0.0f32; n];
         self.mic.read_into(&mut mic, 1.0);
         let mut out = vec![0.0f32; n];
-        self.system.read_into(&mut out, s.system_gain);
+        self.system.read_into(&mut out, if s.system_muted { 0.0 } else { s.system_gain });
         let mut music = vec![0.0f32; n];
-        self.bgm.read_into(&mut music, 1.0);
+        self.bgm.read_into(&mut music, if s.bgm_muted { 0.0 } else { 1.0 });
+        self.sfx.mix_into(&mut out, s.sfx_gain);
 
-        let mic_on = s.mic_gain > 0.0;
+        let mic_on = s.mic_gain > 0.0 && !s.mic_muted && !s.break_mutes_mic;
         let mut peak = 0.0f32;
         if mic_on {
             st.effects.process(&mut mic);
@@ -320,6 +423,24 @@ mod tests {
         let out = m.render(2_400);
         // mic 0.3 + bgm 0.5 * 0.25
         assert!((out[out.len() - 1] - (0.3 + 0.125)).abs() < 0.01, "{}", out[out.len() - 1]);
+    }
+
+    #[test]
+    fn mutes_and_sound_effects() {
+        let m = AudioMixer::default();
+        m.configure(&AudioConfig { system_audio_enabled: true, system_gain: 1.0, ..Default::default() });
+        m.configure_bgm(&BgmConfig { volume: 1.0, ducking: false, ..Default::default() });
+        m.system.write(&vec![0.2; 4_800 * 2]);
+        m.set_muted(Channel::System, true);
+        let out = m.render(480);
+        assert!(out.iter().all(|s| *s == 0.0), "system muted");
+        m.set_muted(Channel::System, false);
+        m.sfx.play(std::sync::Arc::new(vec![0.5; 100 * 2]), 0.5);
+        m.set_sfx_volume(1.0);
+        let out = m.render(200);
+        assert!((out[0] - 0.45).abs() < 1e-6, "system 0.2 + sfx 0.25: {}", out[0]);
+        assert!((out[399] - 0.2).abs() < 1e-6, "sound finished: {}", out[399]);
+        assert!(!m.sfx.is_active());
     }
 
     #[test]

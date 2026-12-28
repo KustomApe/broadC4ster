@@ -154,12 +154,62 @@ pub struct Destinations {
     pub youtube: DestinationConfig,
     pub twitch: DestinationConfig,
     pub kick: DestinationConfig,
+    /// Any other RTMP / RTMPS / SRT server.
+    pub custom: Vec<CustomDestination>,
 }
 
 impl Default for Destinations {
     fn default() -> Self {
         let d = |p: Platform| DestinationConfig { enabled: false, server_url: p.default_server().into() };
-        Destinations { youtube: d(Platform::Youtube), twitch: d(Platform::Twitch), kick: d(Platform::Kick) }
+        Destinations { youtube: d(Platform::Youtube), twitch: d(Platform::Twitch), kick: d(Platform::Kick), custom: Vec::new() }
+    }
+}
+
+/// A user-defined destination. Its stream key lives in the keychain under `streamkey.custom.<id>`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomDestination {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// rtmp://…, rtmps://… or srt://… (SRT carries its stream ID in the URL).
+    pub server_url: String,
+}
+
+impl Default for CustomDestination {
+    fn default() -> Self {
+        CustomDestination { id: uuid::Uuid::new_v4().to_string(), name: "カスタム".into(), enabled: true, server_url: String::new() }
+    }
+}
+
+impl CustomDestination {
+    pub fn keychain_account(&self) -> String {
+        format!("streamkey.custom.{}", self.id)
+    }
+
+    /// The output URL: the server URL, with the key appended as a path for RTMP.
+    pub fn output_url(&self, key: &str) -> String {
+        let server = self.server_url.trim();
+        let key = key.trim();
+        if key.is_empty() || server.to_ascii_lowercase().starts_with("srt://") {
+            server.to_string()
+        } else {
+            format!("{}/{key}", server.trim_end_matches('/'))
+        }
+    }
+}
+
+/// Automatic reconnection of a destination that drops while live.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReconnectConfig {
+    pub enabled: bool,
+    pub max_attempts: u32,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        ReconnectConfig { enabled: true, max_attempts: 10 }
     }
 }
 
@@ -366,6 +416,40 @@ pub struct VideoConfig {
     pub background_image_path: String,
     /// true: fill the frame (cropping the image); false: fit the whole image.
     pub background_image_fill: bool,
+    /// What the screen capture shows: a whole display or one window.
+    pub capture_target: CaptureTarget,
+    /// The captured window, found again by app and title when its ID changes (e.g. after a relaunch).
+    pub window_id: u32,
+    pub window_app: String,
+    pub window_title: String,
+    /// Show only part of the captured picture (normalized rectangle).
+    pub crop_enabled: bool,
+    pub crop_x: f64,
+    pub crop_y: f64,
+    pub crop_w: f64,
+    pub crop_h: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureTarget {
+    #[default]
+    Display,
+    Window,
+}
+
+impl VideoConfig {
+    /// The crop rectangle, clamped to the picture; None when off or empty.
+    pub fn crop_rect(&self) -> Option<[f64; 4]> {
+        if !self.crop_enabled {
+            return None;
+        }
+        let x = self.crop_x.clamp(0.0, 0.99);
+        let y = self.crop_y.clamp(0.0, 0.99);
+        let w = self.crop_w.clamp(0.01, 1.0 - x);
+        let h = self.crop_h.clamp(0.01, 1.0 - y);
+        Some([x, y, w, h])
+    }
 }
 
 impl Default for VideoConfig {
@@ -383,6 +467,15 @@ impl Default for VideoConfig {
             background_color: Rgba::rgb(0.08, 0.09, 0.12),
             background_image_path: String::new(),
             background_image_fill: true,
+            capture_target: CaptureTarget::Display,
+            window_id: 0,
+            window_app: String::new(),
+            window_title: String::new(),
+            crop_enabled: false,
+            crop_x: 0.0,
+            crop_y: 0.0,
+            crop_w: 1.0,
+            crop_h: 1.0,
         }
     }
 }
@@ -647,6 +740,12 @@ pub struct ChatConfig {
     pub kick_pusher_cluster: String,
     pub auto_connect: bool,
     pub youtube_mode: YouTubeChatMode,
+    /// OAuth client IDs for posting to chat (secrets are kept in the keychain).
+    pub youtube_client_id: String,
+    pub twitch_client_id: String,
+    pub kick_client_id: String,
+    /// Port of the local redirect URL registered for Kick (http://localhost:PORT/callback).
+    pub kick_redirect_port: u16,
 }
 
 impl Default for ChatConfig {
@@ -661,6 +760,10 @@ impl Default for ChatConfig {
             kick_pusher_cluster: "us2".into(),
             auto_connect: false,
             youtube_mode: YouTubeChatMode::Auto,
+            youtube_client_id: String::new(),
+            twitch_client_id: String::new(),
+            kick_client_id: String::new(),
+            kick_redirect_port: 53682,
         }
     }
 }
@@ -668,8 +771,17 @@ impl Default for ChatConfig {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingConfig {
+    /// Start recording whenever the stream starts (and stop with it).
     pub enabled: bool,
     pub folder: String,
+    /// Rewrite the finished .mkv as .mp4 (no re-encoding).
+    pub remux_mp4: bool,
+    /// Keep the .mkv after it has been rewritten as .mp4.
+    pub keep_mkv: bool,
+    /// Encode the recording separately, with its own bitrate and encoder.
+    pub separate_quality: bool,
+    pub bitrate_kbps: u32,
+    pub encoder: String,
 }
 
 impl Default for RecordingConfig {
@@ -678,7 +790,484 @@ impl Default for RecordingConfig {
             .or_else(|| dirs::home_dir().map(|h| h.join("Movies")))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        RecordingConfig { enabled: false, folder }
+        RecordingConfig {
+            enabled: false,
+            folder,
+            remux_mp4: true,
+            keep_mkv: false,
+            separate_quality: false,
+            bitrate_kbps: 16000,
+            encoder: "h264_videotoolbox".into(),
+        }
+    }
+}
+
+
+// MARK: - Chat filter
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterScope {
+    /// Hidden in the chat panel and on the stream.
+    #[default]
+    Everywhere,
+    /// Still listed in the chat panel (dimmed), but never shown on the stream.
+    OverlayOnly,
+}
+
+impl FilterScope {
+    pub const ALL: [FilterScope; 2] = [FilterScope::Everywhere, FilterScope::OverlayOnly];
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterScope::Everywhere => "パネルと配信画面の両方で非表示",
+            FilterScope::OverlayOnly => "配信画面だけ非表示（パネルには薄く表示）",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatFilterConfig {
+    pub enabled: bool,
+    /// Words (or regular expressions when `use_regex`) that hide a comment.
+    pub ng_words: Vec<String>,
+    /// Hidden users: "name" for any service, or "youtube:name" / "twitch:name" / "kick:name".
+    pub ng_users: Vec<String>,
+    pub scope: FilterScope,
+    /// Comments with links never go on the stream.
+    pub hide_urls_on_overlay: bool,
+    pub use_regex: bool,
+}
+
+impl Default for ChatFilterConfig {
+    fn default() -> Self {
+        ChatFilterConfig {
+            enabled: true,
+            ng_words: Vec::new(),
+            ng_users: Vec::new(),
+            scope: FilterScope::Everywhere,
+            hide_urls_on_overlay: false,
+            use_regex: false,
+        }
+    }
+}
+
+// MARK: - Alerts
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertKind {
+    SuperChat,
+    Bits,
+    Membership,
+    Gift,
+    Raid,
+}
+
+impl AlertKind {
+    pub const ALL: [AlertKind; 5] = [AlertKind::SuperChat, AlertKind::Bits, AlertKind::Membership, AlertKind::Gift, AlertKind::Raid];
+    pub fn label(self) -> &'static str {
+        match self {
+            AlertKind::SuperChat => "Super Chat・Super Sticker",
+            AlertKind::Bits => "Bits・Kicks",
+            AlertKind::Membership => "メンバー加入・サブスク",
+            AlertKind::Gift => "ギフト",
+            AlertKind::Raid => "レイド・ホスト",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            AlertKind::SuperChat => "💴",
+            AlertKind::Bits => "💎",
+            AlertKind::Membership => "⭐",
+            AlertKind::Gift => "🎁",
+            AlertKind::Raid => "🚀",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertKindConfig {
+    pub enabled: bool,
+    /// Sound played with the alert; empty for none.
+    pub sound_path: String,
+    pub volume: f64,
+}
+
+impl Default for AlertKindConfig {
+    fn default() -> Self {
+        AlertKindConfig { enabled: true, sound_path: String::new(), volume: 0.8 }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsConfig {
+    pub enabled: bool,
+    /// Seconds an alert stays on screen.
+    pub duration: f64,
+    /// Card center, normalized (y from the top).
+    pub center_x: f64,
+    pub center_y: f64,
+    /// Card width as a fraction of the output width.
+    pub width_fraction: f64,
+    pub super_chat: AlertKindConfig,
+    pub bits: AlertKindConfig,
+    pub membership: AlertKindConfig,
+    pub gift: AlertKindConfig,
+    pub raid: AlertKindConfig,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            enabled: true,
+            duration: 7.0,
+            center_x: 0.5,
+            center_y: 0.2,
+            width_fraction: 0.5,
+            super_chat: AlertKindConfig::default(),
+            bits: AlertKindConfig::default(),
+            membership: AlertKindConfig::default(),
+            gift: AlertKindConfig::default(),
+            raid: AlertKindConfig::default(),
+        }
+    }
+}
+
+impl AlertsConfig {
+    pub fn kind(&self, k: AlertKind) -> &AlertKindConfig {
+        match k {
+            AlertKind::SuperChat => &self.super_chat,
+            AlertKind::Bits => &self.bits,
+            AlertKind::Membership => &self.membership,
+            AlertKind::Gift => &self.gift,
+            AlertKind::Raid => &self.raid,
+        }
+    }
+    pub fn kind_mut(&mut self, k: AlertKind) -> &mut AlertKindConfig {
+        match k {
+            AlertKind::SuperChat => &mut self.super_chat,
+            AlertKind::Bits => &mut self.bits,
+            AlertKind::Membership => &mut self.membership,
+            AlertKind::Gift => &mut self.gift,
+            AlertKind::Raid => &mut self.raid,
+        }
+    }
+}
+
+// MARK: - Overlay layers
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerKind {
+    #[default]
+    Image,
+    Text,
+}
+
+/// An image or a line of text placed on the stream.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayerConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: LayerKind,
+    pub visible: bool,
+    /// Top-left corner, normalized.
+    pub x: f64,
+    pub y: f64,
+    /// Width as a fraction of the output width (images keep their aspect ratio; text wraps or scrolls in it).
+    pub width: f64,
+    pub opacity: f64,
+    pub image_path: String,
+    /// Text; {time}, {date}, {elapsed} are replaced (clock, date, time since going live).
+    pub text: String,
+    /// Font size in points at 1080p.
+    pub font_size: f64,
+    pub text_color: Rgba,
+    pub background: Rgba,
+    pub bold: bool,
+    /// Scroll the text from right to left like a ticker.
+    pub scroll: bool,
+    /// Pixels per second at 1080p.
+    pub scroll_speed: f64,
+}
+
+impl Default for LayerConfig {
+    fn default() -> Self {
+        LayerConfig {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "レイヤー".into(),
+            kind: LayerKind::Image,
+            visible: true,
+            x: 0.02,
+            y: 0.03,
+            width: 0.15,
+            opacity: 1.0,
+            image_path: String::new(),
+            text: String::new(),
+            font_size: 32.0,
+            text_color: Rgba::WHITE,
+            background: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.5 },
+            bold: true,
+            scroll: false,
+            scroll_speed: 120.0,
+        }
+    }
+}
+
+// MARK: - Scenes
+
+/// A saved layout: background, camera bubble, comment overlay and layers.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scene {
+    pub id: String,
+    pub name: String,
+    pub background: BackgroundSource,
+    pub display_id: u32,
+    pub show_cursor: bool,
+    pub background_color: Rgba,
+    pub background_image_path: String,
+    pub background_image_fill: bool,
+    pub capture_target: CaptureTarget,
+    pub window_id: u32,
+    pub window_app: String,
+    pub window_title: String,
+    pub crop_enabled: bool,
+    pub crop_x: f64,
+    pub crop_y: f64,
+    pub crop_w: f64,
+    pub crop_h: f64,
+    pub camera: CameraOverlayConfig,
+    pub comments: CommentOverlayConfig,
+    pub layers: Vec<LayerConfig>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene::capture("シーン", &StudioConfig::default())
+    }
+}
+
+impl Scene {
+    /// A scene holding the current layout.
+    pub fn capture(name: &str, c: &StudioConfig) -> Self {
+        let v = &c.video;
+        Scene {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            background: v.background,
+            display_id: v.display_id,
+            show_cursor: v.show_cursor,
+            background_color: v.background_color,
+            background_image_path: v.background_image_path.clone(),
+            background_image_fill: v.background_image_fill,
+            capture_target: v.capture_target,
+            window_id: v.window_id,
+            window_app: v.window_app.clone(),
+            window_title: v.window_title.clone(),
+            crop_enabled: v.crop_enabled,
+            crop_x: v.crop_x,
+            crop_y: v.crop_y,
+            crop_w: v.crop_w,
+            crop_h: v.crop_h,
+            camera: c.camera.clone(),
+            comments: c.comments.clone(),
+            layers: c.layers.clone(),
+        }
+    }
+
+    /// Updates this scene from the current layout, keeping its ID and name.
+    pub fn update_from(&mut self, c: &StudioConfig) {
+        let (id, name) = (self.id.clone(), self.name.clone());
+        *self = Scene::capture(&name, c);
+        self.id = id;
+    }
+
+    /// Puts this scene's layout into the working settings.
+    pub fn apply_to(&self, c: &mut StudioConfig) {
+        let v = &mut c.video;
+        v.background = self.background;
+        v.display_id = self.display_id;
+        v.show_cursor = self.show_cursor;
+        v.background_color = self.background_color;
+        v.background_image_path = self.background_image_path.clone();
+        v.background_image_fill = self.background_image_fill;
+        v.capture_target = self.capture_target;
+        v.window_id = self.window_id;
+        v.window_app = self.window_app.clone();
+        v.window_title = self.window_title.clone();
+        v.crop_enabled = self.crop_enabled;
+        v.crop_x = self.crop_x;
+        v.crop_y = self.crop_y;
+        v.crop_w = self.crop_w;
+        v.crop_h = self.crop_h;
+        c.camera = self.camera.clone();
+        c.comments = self.comments.clone();
+        c.layers = self.layers.clone();
+    }
+
+    /// Whether the working settings still match this scene.
+    pub fn matches(&self, c: &StudioConfig) -> bool {
+        let mut probe = Scene::capture(&self.name, c);
+        probe.id = self.id.clone();
+        probe == *self
+    }
+}
+
+// MARK: - Sound board
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundButton {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub volume: f64,
+    /// Shortcut such as "Cmd+Shift+1"; empty for none.
+    pub hotkey: String,
+}
+
+impl Default for SoundButton {
+    fn default() -> Self {
+        SoundButton { id: uuid::Uuid::new_v4().to_string(), name: "効果音".into(), path: String::new(), volume: 0.8, hotkey: String::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundBoardConfig {
+    pub sounds: Vec<SoundButton>,
+    /// Level of all sound effects (and alert sounds) in the stream.
+    pub volume: f64,
+    /// Level heard on this Mac.
+    pub monitor_volume: f64,
+}
+
+impl Default for SoundBoardConfig {
+    fn default() -> Self {
+        SoundBoardConfig { sounds: Vec::new(), volume: 1.0, monitor_volume: 0.6 }
+    }
+}
+
+// MARK: - Break screen
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BreakConfig {
+    /// Shown full screen during a break; empty uses the background color.
+    pub image_path: String,
+    pub text: String,
+    pub mute_mic: bool,
+    pub hide_camera: bool,
+    pub hide_comments: bool,
+}
+
+impl Default for BreakConfig {
+    fn default() -> Self {
+        BreakConfig { image_path: String::new(), text: "休憩中 — すぐに戻ります".into(), mute_mic: true, hide_camera: true, hide_comments: false }
+    }
+}
+
+// MARK: - Shortcuts
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    ToggleLive,
+    ToggleRecording,
+    TestComment,
+    OpenSettings,
+    ToggleBgm,
+    MuteMic,
+    MuteSystem,
+    MuteBgm,
+    ToggleBreak,
+    ClearSpotlight,
+    NextScene,
+    PreviousScene,
+}
+
+impl Action {
+    pub const ALL: [Action; 12] = [
+        Action::ToggleLive,
+        Action::ToggleRecording,
+        Action::MuteMic,
+        Action::MuteSystem,
+        Action::MuteBgm,
+        Action::ToggleBreak,
+        Action::ToggleBgm,
+        Action::NextScene,
+        Action::PreviousScene,
+        Action::ClearSpotlight,
+        Action::TestComment,
+        Action::OpenSettings,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::ToggleLive => "配信開始・停止",
+            Action::ToggleRecording => "録画開始・停止",
+            Action::TestComment => "テストコメント",
+            Action::OpenSettings => "設定を開く",
+            Action::ToggleBgm => "BGM の再生・一時停止",
+            Action::MuteMic => "マイクのミュート",
+            Action::MuteSystem => "システム音声のミュート",
+            Action::MuteBgm => "BGM のミュート",
+            Action::ToggleBreak => "休憩モード",
+            Action::ClearSpotlight => "スポットライト解除",
+            Action::NextScene => "次のシーン",
+            Action::PreviousScene => "前のシーン",
+        }
+    }
+    pub fn default_key(self) -> &'static str {
+        match self {
+            Action::ToggleLive => "Cmd+Shift+L",
+            Action::ToggleRecording => "Cmd+Shift+R",
+            Action::TestComment => "Cmd+Shift+T",
+            Action::OpenSettings => "Cmd+Comma",
+            Action::ToggleBgm => "Alt+Space",
+            Action::MuteMic => "Cmd+Shift+M",
+            Action::MuteSystem => "",
+            Action::MuteBgm => "",
+            Action::ToggleBreak => "Cmd+Shift+B",
+            Action::ClearSpotlight => "",
+            Action::NextScene => "Cmd+Alt+Right",
+            Action::PreviousScene => "Cmd+Alt+Left",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    /// Action → key combination ("Cmd+Shift+L"); a missing action uses its default, "" disables it.
+    pub keys: std::collections::BTreeMap<String, String>,
+    /// Also react while another app is in front (system-wide hot keys).
+    pub global: bool,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        ShortcutConfig { keys: Default::default(), global: false }
+    }
+}
+
+impl ShortcutConfig {
+    fn name(a: Action) -> String {
+        serde_json::to_value(a).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+    }
+    pub fn key(&self, a: Action) -> String {
+        self.keys.get(&Self::name(a)).cloned().unwrap_or_else(|| a.default_key().to_string())
+    }
+    pub fn set(&mut self, a: Action, key: &str) {
+        if key == a.default_key() {
+            self.keys.remove(&Self::name(a));
+        } else {
+            self.keys.insert(Self::name(a), key.to_string());
+        }
     }
 }
 
@@ -694,6 +1283,18 @@ pub struct StudioConfig {
     pub recording: RecordingConfig,
     pub bgm: BgmConfig,
     pub ffmpeg_path: String,
+    pub reconnect: ReconnectConfig,
+    pub layers: Vec<LayerConfig>,
+    pub scenes: Vec<Scene>,
+    /// ID of the scene last switched to.
+    pub active_scene: String,
+    /// Cross-fade between scenes, in seconds (0 = cut).
+    pub scene_fade: f64,
+    pub chat_filter: ChatFilterConfig,
+    pub alerts: AlertsConfig,
+    pub sound_board: SoundBoardConfig,
+    pub break_screen: BreakConfig,
+    pub shortcuts: ShortcutConfig,
 }
 
 impl StudioConfig {
@@ -728,6 +1329,11 @@ impl StudioConfig {
 pub struct Secrets {
     pub stream_keys: [String; 3],
     pub youtube_api_key: String,
+    /// Keys of custom destinations, by destination ID.
+    pub custom_keys: std::collections::BTreeMap<String, String>,
+    /// OAuth client secrets (YouTube, Kick); Twitch needs none.
+    pub youtube_client_secret: String,
+    pub kick_client_secret: String,
 }
 
 impl Secrets {
@@ -741,12 +1347,23 @@ impl Secrets {
         &mut self.stream_keys[Self::index(p)]
     }
 
-    pub fn load() -> Self {
+    pub fn custom_key(&self, id: &str) -> &str {
+        self.custom_keys.get(id).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn load(config: &StudioConfig) -> Self {
         let mut s = Secrets::default();
         for p in Platform::ALL {
             *s.stream_key_mut(p) = crate::keychain::get(&format!("streamkey.{}", p.key())).unwrap_or_default();
         }
         s.youtube_api_key = crate::keychain::get("youtube.apikey").unwrap_or_default();
+        for d in &config.destinations.custom {
+            if let Some(k) = crate::keychain::get(&d.keychain_account()) {
+                s.custom_keys.insert(d.id.clone(), k);
+            }
+        }
+        s.youtube_client_secret = crate::keychain::get("oauth.youtube.secret").unwrap_or_default();
+        s.kick_client_secret = crate::keychain::get("oauth.kick.secret").unwrap_or_default();
         s
     }
 
@@ -760,6 +1377,20 @@ impl Secrets {
         if self.youtube_api_key != old.youtube_api_key {
             crate::keychain::set("youtube.apikey", &self.youtube_api_key);
         }
+        for (id, key) in &self.custom_keys {
+            if old.custom_keys.get(id) != Some(key) {
+                crate::keychain::set(&format!("streamkey.custom.{id}"), key);
+            }
+        }
+        for id in old.custom_keys.keys().filter(|id| !self.custom_keys.contains_key(*id)) {
+            crate::keychain::set(&format!("streamkey.custom.{id}"), "");
+        }
+        if self.youtube_client_secret != old.youtube_client_secret {
+            crate::keychain::set("oauth.youtube.secret", &self.youtube_client_secret);
+        }
+        if self.kick_client_secret != old.kick_client_secret {
+            crate::keychain::set("oauth.kick.secret", &self.kick_client_secret);
+        }
     }
 }
 
@@ -771,6 +1402,49 @@ mod tests {
     fn hex_colors() {
         assert_eq!(Rgba::from_hex("#FF0000"), Some(Rgba::rgb(1.0, 0.0, 0.0)));
         assert_eq!(Rgba::from_hex("zz"), None);
+    }
+
+    #[test]
+    fn custom_destination_urls() {
+        let mut d = CustomDestination { server_url: "rtmp://live.example.com/app/".into(), ..Default::default() };
+        assert_eq!(d.output_url(" KEY "), "rtmp://live.example.com/app/KEY");
+        assert_eq!(d.output_url(""), "rtmp://live.example.com/app/");
+        d.server_url = "srt://host:9000?streamid=abc".into();
+        assert_eq!(d.output_url("ignored"), "srt://host:9000?streamid=abc");
+    }
+
+    #[test]
+    fn scenes_round_trip() {
+        let mut c = StudioConfig::default();
+        c.video.background = BackgroundSource::Image;
+        c.camera.size = 0.5;
+        let scene = Scene::capture("A", &c);
+        assert!(scene.matches(&c));
+        let mut other = StudioConfig::default();
+        scene.apply_to(&mut other);
+        assert_eq!(other.video.background, BackgroundSource::Image);
+        assert_eq!(other.camera.size, 0.5);
+        assert!(scene.matches(&other));
+        other.camera.size = 0.3;
+        assert!(!scene.matches(&other));
+    }
+
+    #[test]
+    fn shortcut_defaults_and_overrides() {
+        let mut s = ShortcutConfig::default();
+        assert_eq!(s.key(Action::ToggleLive), "Cmd+Shift+L");
+        s.set(Action::ToggleLive, "Cmd+L");
+        assert_eq!(s.key(Action::ToggleLive), "Cmd+L");
+        s.set(Action::ToggleLive, "Cmd+Shift+L");
+        assert!(s.keys.is_empty());
+        s.set(Action::MuteMic, "");
+        assert_eq!(s.key(Action::MuteMic), "");
+    }
+
+    #[test]
+    fn crop_is_clamped() {
+        let v = VideoConfig { crop_enabled: true, crop_x: 0.5, crop_y: -1.0, crop_w: 0.9, crop_h: 0.0, ..Default::default() };
+        assert_eq!(v.crop_rect(), Some([0.5, 0.0, 0.5, 0.01]));
     }
 
     #[test]

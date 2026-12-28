@@ -6,6 +6,7 @@ pub mod output;
 pub mod bgm;
 pub mod screen;
 pub mod segment;
+pub mod sfx;
 
 use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;

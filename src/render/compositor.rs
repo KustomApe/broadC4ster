@@ -1,9 +1,12 @@
 //! Builds one output frame from the background, the camera bubble and the comment overlay.
 //! All geometry is in output pixels with a top-left origin.
 
-use super::overlay::OverlayImage;
-use crate::config::{BackgroundSource, CameraOverlayConfig, CameraShape, Rgba, VideoConfig};
+use super::RenderConfig;
+use super::overlay::{OverlayImage, OverlayLayer};
+use crate::config::{BackgroundSource, CameraOverlayConfig, CameraShape, LayerKind, Rgba, VideoConfig};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tiny_skia::{
     FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, Rect, SpreadMode, Transform,
 };
@@ -89,6 +92,9 @@ pub struct Compositor {
     bg_image: Option<(String, Option<Arc<Pixmap>>)>,
     /// Image inserted behind the cut-out person.
     cam_bg_image: Option<(String, Option<Arc<Pixmap>>)>,
+    break_image: Option<(String, Option<Arc<Pixmap>>)>,
+    /// Images of image layers, by path.
+    layer_images: HashMap<String, Option<Arc<Pixmap>>>,
 }
 
 /// The camera picture and whether its background has been removed.
@@ -101,16 +107,24 @@ impl Compositor {
     pub fn compose(
         &mut self,
         out: &mut Pixmap,
-        video: &VideoConfig,
-        cam: &CameraOverlayConfig,
+        rc: &RenderConfig,
         screen: Option<&Pixmap>,
         camera: Option<CameraFrame>,
         overlay: Option<&OverlayImage>,
+        rects: &mut HashMap<String, [f32; 4]>,
     ) {
+        let (video, cam) = (&rc.video, &rc.camera);
         let (cw, ch) = (out.width() as f32, out.height() as f32);
         out.fill(video.background_color.with_alpha(1.0).skia());
 
-        match video.background {
+        let on_break = rc.break_screen.is_some();
+        if let Some(b) = &rc.break_screen {
+            if let Some(img) = cached_image(&mut self.break_image, &b.image_path) {
+                draw(out, &img, fit_transform(img.width() as f32, img.height() as f32, cw, ch, true, false));
+            }
+        }
+        let background = if on_break { BackgroundSource::Color } else { video.background };
+        match background {
             BackgroundSource::Screen => {
                 if let Some(s) = screen {
                     let t = fit_transform(s.width() as f32, s.height() as f32, cw, ch, false, false);
@@ -138,16 +152,46 @@ impl Compositor {
             BackgroundSource::Color => {}
         }
 
-        if cam.enabled && video.background != BackgroundSource::Camera {
+        let hide_camera = rc.break_screen.as_ref().is_some_and(|b| b.hide_camera);
+        let bubble = cam.enabled && (video.background != BackgroundSource::Camera || on_break) && !hide_camera;
+        if bubble {
             if let Some(c) = camera {
                 self.camera_bubble(out, c.pixmap, c.cut_out && cam.remove_background, cam);
             }
         }
+        // Image layers, then the rendered overlay (text layers, comments, alerts).
+        for l in rc.layers.iter().filter(|l| l.visible && l.kind == LayerKind::Image) {
+            let Some(img) = self.layer_image(&l.image_path) else { continue };
+            let w = (cw * l.width as f32).max(1.0);
+            let s = w / img.width() as f32;
+            let h = img.height() as f32 * s;
+            let (x, y) = (cw * l.x as f32, ch * l.y as f32);
+            let t = Transform::from_row(s, 0.0, 0.0, s, x, y);
+            let paint = PixmapPaint { opacity: l.opacity.clamp(0.0, 1.0) as f32, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+            out.draw_pixmap(0, 0, img.as_ref().as_ref(), &paint, t, None);
+            rects.insert(l.id.clone(), [x / cw, y / ch, w / cw, h / ch]);
+        }
         if let Some(o) = overlay {
             for layer in &o.layers {
-                out.draw_pixmap(layer.x, layer.y, layer.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                draw_layer(out, layer);
+            }
+            for (id, r) in &o.rects {
+                rects.insert(id.clone(), *r);
             }
         }
+    }
+
+    fn layer_image(&mut self, path: &str) -> Option<Arc<Pixmap>> {
+        if path.is_empty() {
+            return None;
+        }
+        if !self.layer_images.contains_key(path) {
+            if self.layer_images.len() > 32 {
+                self.layer_images.clear();
+            }
+            self.layer_images.insert(path.to_string(), load_image(path).map(Arc::new));
+        }
+        self.layer_images.get(path).cloned().flatten()
     }
 
     fn background_image(&mut self, path: &str) -> Option<Arc<Pixmap>> {
@@ -294,6 +338,37 @@ impl Compositor {
         layer.draw_pixmap(0, 0, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         out.draw_pixmap((px - ox) as i32, (py - oy) as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
+}
+
+/// Clock for scrolling layers, shared by every frame.
+fn epoch() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Draws one overlay layer: at its place, or (a ticker) scrolled within its clip width.
+fn draw_layer(out: &mut Pixmap, layer: &OverlayLayer) {
+    let paint = PixmapPaint { opacity: layer.opacity, ..PixmapPaint::default() };
+    let Some(sc) = &layer.scroll else {
+        out.draw_pixmap(layer.x, layer.y, layer.pixmap.as_ref(), &paint, Transform::identity(), None);
+        return;
+    };
+    let (clip_w, h) = (sc.clip_w.max(1) as u32, layer.pixmap.height());
+    let Some(mut clip) = Pixmap::new(clip_w, h) else { return };
+    if let Some(bg) = sc.background {
+        clip.fill(bg.skia());
+    }
+    let pw = layer.pixmap.width() as f32;
+    // The text enters from the right edge and leaves on the left, then comes round again.
+    let period = pw + clip_w as f32;
+    let shift = (epoch().elapsed().as_secs_f32() * sc.speed).rem_euclid(period);
+    let x = clip_w as f32 - shift;
+    for dx in [x, x + period] {
+        if dx < clip_w as f32 && dx + pw > 0.0 {
+            clip.draw_pixmap(dx.round() as i32, 0, layer.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    }
+    out.draw_pixmap(layer.x, layer.y, clip.as_ref(), &paint, Transform::identity(), None);
 }
 
 fn cached_image(slot: &mut Option<(String, Option<Arc<Pixmap>>)>, path: &str) -> Option<Arc<Pixmap>> {
@@ -474,7 +549,7 @@ mod tests {
         }
         let mut out = Pixmap::new(320, 180).unwrap();
         let bg = video.background_color.with_alpha(1.0).skia().to_color_u8();
-        Compositor::default().compose(&mut out, &video, &cam_cfg, None, Some(CameraFrame { pixmap: &cam, cut_out: true }), None);
+        Compositor::default().compose(&mut out, &crate::render::RenderConfig { video: video.clone(), camera: cam_cfg.clone(), ..Default::default() }, None, Some(CameraFrame { pixmap: &cam, cut_out: true }), None, &mut std::collections::HashMap::new());
         // Inside the person: green. Right of it: the background shows through (not black, not green).
         let person = out.pixel(110, 90).unwrap();
         assert_eq!((person.red(), person.green()), (0, 255));
@@ -492,7 +567,7 @@ mod tests {
         let mut cam = Pixmap::new(64, 48).unwrap();
         cam.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
         let mut out = Pixmap::new(320, 180).unwrap();
-        Compositor::default().compose(&mut out, &video, &cam_cfg, None, Some(CameraFrame { pixmap: &cam, cut_out: false }), None);
+        Compositor::default().compose(&mut out, &crate::render::RenderConfig { video: video.clone(), camera: cam_cfg.clone(), ..Default::default() }, None, Some(CameraFrame { pixmap: &cam, cut_out: false }), None, &mut std::collections::HashMap::new());
         let center = out.pixel(160, 90).unwrap();
         assert_eq!((center.red(), center.green(), center.blue()), (0, 255, 0));
         let corner = out.pixel(0, 0).unwrap();
